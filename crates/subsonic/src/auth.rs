@@ -5,18 +5,35 @@ use music::{Library, credentials};
 use opensubsonic::Auth;
 use serde::{Deserialize, Serialize};
 
+/// How a stored Subsonic sign-in authenticates: either an OpenSubsonic API key (`apiKey` alone)
+/// or a Subsonic username and password with a cached cover signature.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum StoredAuth {
+    ApiKey {
+        api_key: String,
+        /// Username resolved via OpenSubsonic's `tokenInfo`, when the server supports it.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        username: Option<String>,
+    },
+    Password {
+        username: String,
+        password: String,
+        /// The token and salt every cover url is signed with. Made once at sign-in and kept, so a
+        /// cover keeps one url across launches and the image caches can hold it.
+        #[serde(default)]
+        signature: Option<Signature>,
+    },
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Credentials {
     pub server: String,
-    pub username: String,
-    pub password: String,
+    #[serde(flatten)]
+    pub auth: StoredAuth,
     /// What the user calls this connection, shown in place of the username.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
-    /// The token and salt every cover url is signed with. Made once at sign-in and kept, so a
-    /// cover keeps one url across launches and the image caches can hold it.
-    #[serde(default)]
-    pub signature: Option<Signature>,
     /// The one library an account was scoped to before several could be chosen. Loading moves
     /// it into `libraries`, so it is never written again.
     #[serde(default, skip_serializing)]
@@ -28,6 +45,16 @@ pub struct Credentials {
 }
 
 impl Credentials {
+    /// The username associated with this account, if known.
+    pub fn username(&self) -> Option<&str> {
+        match &self.auth {
+            StoredAuth::Password { username, .. } => (!username.is_empty()).then_some(username),
+            StoredAuth::ApiKey { username, .. } => {
+                username.as_deref().filter(|name| !name.is_empty())
+            }
+        }
+    }
+
     /// Moves a library kept the old way into `libraries`, so the next write keeps it.
     fn settled(mut self) -> Self {
         if let Some(library) = self.library.take()
@@ -61,6 +88,17 @@ pub fn sign(username: &str, password: &str) -> Signature {
     signature
 }
 
+/// Stable non-reversible fingerprint of a secret, used to tell apart two API-key accounts on the
+/// same server when the server does not report a username.
+pub fn fingerprint(secret: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in secret.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
 /// Where the account with slug `slug` keeps its sign-in.
 fn path(slug: &str) -> PathBuf {
     credentials::dir(slug).join(credentials::FILE)
@@ -78,17 +116,19 @@ pub fn normalize_server(raw: &str) -> Result<String> {
     Ok(with_scheme)
 }
 
-/// The sign-in kept for the account `slug`, or `None` when there is none or it names no user.
+/// The sign-in kept for the account `slug`, or `None` when there is none or its credentials are
+/// empty.
 pub fn load(slug: &str) -> Option<Credentials> {
     let bytes = std::fs::read(path(slug)).ok()?;
     let mut credentials = serde_json::from_slice::<Credentials>(&bytes)
         .ok()?
         .settled();
     credentials.server = normalize_server(&credentials.server).ok()?;
-    match credentials.username.is_empty() {
-        true => None,
-        false => Some(credentials),
-    }
+    let usable = match &credentials.auth {
+        StoredAuth::Password { username, .. } => !username.is_empty(),
+        StoredAuth::ApiKey { api_key, .. } => !api_key.is_empty(),
+    };
+    usable.then_some(credentials)
 }
 
 pub fn store(slug: &str, stored: &Credentials) -> Result<()> {
@@ -103,7 +143,7 @@ pub fn forget(slug: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Credentials, Library, Signature};
+    use super::{Credentials, Library, Signature, StoredAuth};
 
     /// Accounts written before libraries could be chosen carry no `library` field. They must
     /// still load, scoped to the whole server as they always were.
@@ -118,8 +158,15 @@ mod tests {
         let credentials: Credentials = serde_json::from_str(stored).unwrap();
         assert_eq!(credentials.server, "https://music.example.com");
         assert_eq!(
-            credentials.signature.as_ref().map(|s| s.token.as_str()),
-            Some("abc")
+            credentials.auth,
+            StoredAuth::Password {
+                username: "ada".to_owned(),
+                password: "secret".to_owned(),
+                signature: Some(Signature {
+                    token: "abc".to_owned(),
+                    salt: "xyz".to_owned(),
+                }),
+            }
         );
         assert!(credentials.settled().libraries.is_empty());
     }
@@ -133,7 +180,14 @@ mod tests {
             "password": "secret"
         }"#;
         let credentials: Credentials = serde_json::from_str(stored).unwrap();
-        assert_eq!(credentials.signature, None);
+        assert_eq!(
+            credentials.auth,
+            StoredAuth::Password {
+                username: "ada".to_owned(),
+                password: "secret".to_owned(),
+                signature: None,
+            }
+        );
         assert!(credentials.settled().libraries.is_empty());
     }
 
@@ -141,13 +195,15 @@ mod tests {
     fn a_scoped_account_keeps_its_library() {
         let credentials = Credentials {
             server: "https://music.example.com".to_owned(),
-            username: "ada".to_owned(),
-            password: "secret".to_owned(),
+            auth: StoredAuth::Password {
+                username: "ada".to_owned(),
+                password: "secret".to_owned(),
+                signature: Some(Signature {
+                    token: "abc".to_owned(),
+                    salt: "xyz".to_owned(),
+                }),
+            },
             name: None,
-            signature: Some(Signature {
-                token: "abc".to_owned(),
-                salt: "xyz".to_owned(),
-            }),
             library: None,
             libraries: vec![Library {
                 id: 7,
@@ -179,5 +235,46 @@ mod tests {
             credentials.settled().libraries,
             vec![Library { id: 3, name: None }]
         );
+    }
+
+    #[test]
+    fn api_key_credentials_round_trip_without_password() {
+        let stored = r#"{
+            "server": "https://music.example.com",
+            "api_key": "os-secret-key",
+            "name": "Airsonic"
+        }"#;
+        let credentials: Credentials = serde_json::from_str(stored).unwrap();
+        assert_eq!(
+            credentials.auth,
+            StoredAuth::ApiKey {
+                api_key: "os-secret-key".to_owned(),
+                username: None,
+            }
+        );
+        assert_eq!(credentials.username(), None);
+        let written = serde_json::to_string(&credentials).unwrap();
+        assert!(!written.contains("\"password\""));
+    }
+
+    #[test]
+    fn api_key_credentials_with_resolved_username_stay_api_key() {
+        let stored = r#"{
+            "server": "https://music.example.com",
+            "api_key": "os-secret-key",
+            "username": "ada"
+        }"#;
+        let credentials: Credentials = serde_json::from_str(stored).unwrap();
+        assert_eq!(
+            credentials.auth,
+            StoredAuth::ApiKey {
+                api_key: "os-secret-key".to_owned(),
+                username: Some("ada".to_owned()),
+            }
+        );
+        assert_eq!(credentials.username(), Some("ada"));
+        let written = serde_json::to_string(&credentials).unwrap();
+        assert!(!written.contains("\"password\""));
+        assert!(!written.contains("\"signature\""));
     }
 }

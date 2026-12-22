@@ -9,14 +9,14 @@ use music::{
 };
 use opensubsonic::data::{Agent, Cue, CueLine, StructuredLyrics};
 
-use crate::auth::{self, Credentials};
+use crate::auth::{self, Credentials, StoredAuth};
 use crate::{NAME, SLUG, SubsonicClient};
 
 /// The same tier as lyrics read from a local file, since these are most often the tags of the
 /// user's own files.
 const TRUST: u32 = 100;
 
-type Identity = (String, String, String);
+type Identity = (String, StoredAuth);
 
 /// Asks the connected Subsonic server for the lyrics of one of its tracks. Any other track, or no
 /// stored sign-in, gets no answer.
@@ -47,17 +47,8 @@ impl SubsonicLyrics {
         {
             return Ok(Some(client.clone()));
         }
-        let signature = stored
-            .signature
-            .clone()
-            .unwrap_or_else(|| auth::sign(&stored.username, &stored.password));
-        let client = SubsonicClient::new(
-            stored.server,
-            stored.username,
-            stored.password,
-            &signature,
-            stored.libraries.iter().map(|library| library.id).collect(),
-        )?;
+        let library_ids: Vec<i64> = stored.libraries.iter().map(|library| library.id).collect();
+        let client = SubsonicClient::from_credentials(&stored, library_ids)?;
         *held = Some((identity, client.clone()));
         Ok(Some(client))
     }
@@ -114,11 +105,7 @@ impl LyricsProvider for SubsonicLyrics {
 }
 
 fn identity(stored: &Credentials) -> Identity {
-    (
-        stored.server.clone(),
-        stored.username.clone(),
-        stored.password.clone(),
-    )
+    (stored.server.clone(), stored.auth.clone())
 }
 
 /// The main-lane entries of a structured answer, each as the lyrics it holds. Translations and
