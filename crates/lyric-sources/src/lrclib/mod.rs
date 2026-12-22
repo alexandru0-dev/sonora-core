@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 
 const SOURCE: &str = "LrcLib";
 /// How far a lyricsfile's lines may start from those of the LRC in the same entry before the LRC
@@ -62,8 +62,7 @@ impl Found {
 
 #[derive(Deserialize)]
 struct LyricsFile {
-    #[serde(default, deserialize_with = "null_default")]
-    lines: Vec<FileLine>,
+    lines: Option<Vec<FileLine>>,
 }
 
 #[derive(Deserialize)]
@@ -71,8 +70,7 @@ struct FileLine {
     text: String,
     start_ms: u64,
     end_ms: Option<u64>,
-    #[serde(default, deserialize_with = "null_default")]
-    words: Vec<FileWord>,
+    words: Option<Vec<FileWord>>,
 }
 
 #[derive(Deserialize)]
@@ -170,11 +168,12 @@ fn filed(text: &str) -> Option<Vec<LyricsLine>> {
         .ok()?;
     let mut lines: Vec<LyricsLine> = file
         .lines
+        .unwrap_or_default()
         .into_iter()
         .map(|line| LyricsLine {
             start: Duration::from_millis(line.start_ms),
             end: line.end_ms.map(Duration::from_millis),
-            words: worded(line.words),
+            words: line.words.and_then(worded),
             text: line.text,
             romanized: None,
             secondary: Vec::new(),
@@ -234,12 +233,6 @@ fn worded(words: Vec<FileWord>) -> Option<Vec<LyricsWord>> {
         })
         .collect();
     (!words.is_empty()).then_some(words)
-}
-
-fn null_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
-    input: D,
-) -> Result<T, D::Error> {
-    Ok(Option::deserialize(input)?.unwrap_or_default())
 }
 
 #[cfg(test)]
