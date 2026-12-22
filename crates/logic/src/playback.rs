@@ -89,10 +89,12 @@ impl LiveClock {
         self.settle = CLOCK_SETTLE.as_secs_f64() + self.correction.abs();
     }
 
+    /// The position to show now.
     pub fn now(&self) -> Duration {
         self.at(Instant::now())
     }
 
+    /// The position to show at `now`.
     pub fn at(&self, now: Instant) -> Duration {
         let Some(since) = self.since else {
             return self.base;

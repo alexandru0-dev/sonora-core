@@ -102,7 +102,6 @@ impl Room {
     }
 }
 
-/// Whether a track means anything to the other members, which a file on this disk does not.
 /// The capabilities of `needs` this app knows. The server only lets this app into a session
 /// whose needs it listed, so a name left out here is one the server passed on from a client
 /// newer than this one, and no rule of this session.
@@ -121,6 +120,7 @@ pub fn asked_for(needs: &[String]) -> Vec<Capability> {
         .collect()
 }
 
+/// Whether a track means anything to the other members, which a file on this disk does not.
 pub fn shareable(track: &Track) -> bool {
     track.id.as_ref().is_some_and(|id| !id.is_local())
 }
@@ -187,6 +187,7 @@ pub fn ids(tracks: &[(Track, bool)]) -> Vec<(TrackId, bool)> {
         .collect()
 }
 
+/// How far two positions lie from each other, whichever is ahead.
 pub fn apart(a: Duration, b: Duration) -> Duration {
     a.abs_diff(b)
 }

@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pages::Peek;
 
+/// How many hits of each kind a search shows.
 pub const LIMIT: usize = 20;
 const EXACT: u32 = 100;
 const PREFIX: u32 = 80;
@@ -320,6 +321,7 @@ pub async fn linked_hit(
     }
 }
 
+/// What the hit is called.
 pub fn hit_name(hit: &Hit) -> &str {
     match hit {
         Hit::Song(track) => &track.name,

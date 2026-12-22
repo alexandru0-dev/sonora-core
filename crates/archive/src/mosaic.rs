@@ -49,6 +49,7 @@ pub struct Cache {
 }
 
 impl Cache {
+    /// Where the mosaic of the playlist `id` with this `stamp` lies, when it was built before.
     pub fn cached(&self, id: &ItemId, stamp: u32) -> Option<String> {
         let name = name(id.as_str(), stamp);
         self.holds(&name).then(|| located(&self.folder.join(name)))

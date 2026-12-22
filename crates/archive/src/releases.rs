@@ -227,6 +227,7 @@ fn remember(cache: &storage::Cache, stored: &[(String, Stored)], started: i64) {
     }
 }
 
+/// Now, in seconds since the epoch, the way stored releases are dated.
 pub fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

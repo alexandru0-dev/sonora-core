@@ -50,6 +50,7 @@ pub struct Restored {
     pub sets: Vec<(Collection, ItemId, Set)>,
 }
 
+/// The list of downloads in `state.sqlite`. Every call blocks on it.
 #[derive(Clone)]
 pub struct Store {
     database: Database,
@@ -66,6 +67,7 @@ impl Store {
             .context("cannot open the downloads list")
     }
 
+    /// Everything listed for `provider`, oldest first. A set that no longer reads is left out.
     pub fn restore(&self, provider: &str) -> Result<Restored> {
         let connection = self.open()?;
         let mut statement = connection.prepare(
@@ -112,6 +114,8 @@ impl Store {
         Ok(Restored { tracks, sets })
     }
 
+    /// Lists tracks to download, each with whether it was asked for on its own. One already listed
+    /// keeps its place and stays asked for on its own.
     pub fn enlist(&self, provider: &str, rows: &[(String, bool)]) -> Result<()> {
         let mut connection = self.open()?;
         let transaction = connection.transaction()?;
@@ -129,6 +133,7 @@ impl Store {
         Ok(())
     }
 
+    /// Marks a track as downloaded.
     pub fn done(&self, provider: &str, id: &str) -> Result<()> {
         self.open()?.execute(
             "UPDATE downloads SET done = 1 WHERE provider = ? AND track_id = ?",
@@ -137,6 +142,7 @@ impl Store {
         Ok(())
     }
 
+    /// Takes tracks off the list.
     pub fn forget(&self, provider: &str, ids: &[String]) -> Result<()> {
         let connection = self.open()?;
         for id in ids {
@@ -148,12 +154,14 @@ impl Store {
         Ok(())
     }
 
+    /// Empties the list of every provider.
     pub fn forget_everything(&self) -> Result<()> {
         self.open()?
             .execute_batch("DELETE FROM downloads; DELETE FROM downloaded_sets;")?;
         Ok(())
     }
 
+    /// Keeps an album or a playlist with its rows, in place of an earlier copy.
     pub fn keep_set(&self, provider: &str, kind: Collection, id: &str, set: &Set) -> Result<()> {
         let value = serde_json::to_string(set)?;
         self.open()?.execute(
@@ -164,6 +172,7 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets an album or a playlist. Its tracks stay listed until [`Store::forget`] drops them.
     pub fn forget_set(&self, provider: &str, kind: Collection, id: &str) -> Result<()> {
         self.open()?.execute(
             "DELETE FROM downloaded_sets WHERE provider = ? AND kind = ? AND set_id = ?",
@@ -186,8 +195,6 @@ fn now() -> i64 {
         .map_or(0, |since| since.as_secs() as i64)
 }
 
-/// Whether two copies of a set would be kept the same, which spares a sync that found
-/// nothing new the write.
 /// Whether a fresh listing holds what the kept set already stores. A playlist's revision is never
 /// stored, so it is left out of the comparison.
 pub fn same(kept: &Set, fresh: &Set) -> bool {

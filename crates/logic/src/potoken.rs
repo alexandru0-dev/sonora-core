@@ -11,7 +11,9 @@ pub const SCRIPT: &str = include_str!("potoken.js");
 /// is never taken down. The first binding rides in the query string because the page has nothing
 /// else to read it from before it loads.
 pub const PAGE: &str = "https://www.youtube.com/embed/jNQXAC9IVRw";
+/// The host the page has to be on before its cookies are read.
 pub const LANDING: &str = "www.youtube.com";
+/// The domain the answers are read from.
 pub const DOMAIN: &str = "youtube.com";
 /// The cookie the page leaves its answers in.
 pub const COOKIE: &str = "SONORA_POT";

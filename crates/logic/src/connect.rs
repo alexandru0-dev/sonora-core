@@ -379,6 +379,7 @@ pub fn hold_playing(state: &mut Arc<Snapshot>, playing: bool) {
     state.playing = playing;
 }
 
+/// The id of the track `state` plays.
 pub fn current_id(state: &Snapshot) -> Option<&str> {
     state.track.as_ref().map(|track| track.id.as_str())
 }

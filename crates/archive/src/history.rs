@@ -26,6 +26,7 @@ const SAME_PLAY_MS: i64 = 5 * 60 * 1_000;
 /// One `plays` row as stored, column by column, so a removed play goes back exactly as it was.
 pub type Row = Vec<Value>;
 
+/// The play log in `state.sqlite`. Every call blocks on it.
 #[derive(Clone)]
 pub struct Store {
     database: Database,
@@ -42,6 +43,7 @@ impl Store {
             .context("cannot open listening history")
     }
 
+    /// Writes down a play made here, `played_at` in milliseconds, and trims the log.
     pub fn save(&self, scope: &str, provider: &str, track: &Track, played_at: i64) -> Result<()> {
         insert(&self.open()?, scope, provider, track, played_at)?;
         self.prune(scope)
@@ -238,6 +240,7 @@ impl Store {
             .context("cannot clear listening history")
     }
 
+    /// The plays of the account, newest first, each with the second it was played at in `added_at`.
     pub fn load(&self, scope: &str) -> Result<Vec<Track>> {
         let connection = self.open()?;
         let mut query = connection
@@ -397,6 +400,7 @@ fn known(
         .context("cannot look for a play in the history")
 }
 
+/// Now, in milliseconds since the epoch, the way the log dates plays.
 pub fn now() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)

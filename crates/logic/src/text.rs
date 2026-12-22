@@ -38,6 +38,7 @@ pub fn fuzzy(haystack: &str, needle: &str) -> Option<u32> {
         .sum()
 }
 
+/// Whether `haystack` holds `needle`, which the caller has lowercased, whatever the case.
 pub fn holds(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
@@ -54,6 +55,7 @@ pub fn fold(text: &str) -> String {
     text.chars().flat_map(char::to_lowercase).collect()
 }
 
+/// Orders two texts whatever their case, without allocating.
 pub fn folded(left: &str, right: &str) -> Ordering {
     let mut left = left.chars().flat_map(char::to_lowercase);
     let mut right = right.chars().flat_map(char::to_lowercase);

@@ -5,8 +5,10 @@ use std::time::Duration;
 use anyhow::Error;
 use music::{SignInFailure, SignInProblem};
 
+/// How often a session is asked whether it is still alive.
 pub const HEARTBEAT: Duration = Duration::from_secs(30);
 
+/// How long to wait before each try to sign a lost session in again. The last one repeats.
 pub const BACKOFF: [Duration; 5] = [
     Duration::ZERO,
     Duration::from_secs(5),
@@ -15,6 +17,7 @@ pub const BACKOFF: [Duration; 5] = [
     Duration::from_secs(300),
 ];
 
+/// Why a sign-in failed, as a listener is told and as a log keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Failure {
     pub problem: Option<SignInProblem>,

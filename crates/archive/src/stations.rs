@@ -43,6 +43,7 @@ pub fn open(database: &Database) -> Result<Connection> {
     database.open()
 }
 
+/// The stations Sonora keeps, in the order they were added.
 pub fn read(database: &Database) -> Result<Vec<RadioStation>> {
     let connection = open(database)?;
     let mut statement = connection.prepare(
@@ -123,6 +124,7 @@ pub fn save(connection: &Connection, station: &RadioStation) -> Result<()> {
     Ok(())
 }
 
+/// Removes one of the stations Sonora keeps.
 pub fn forget(connection: &Connection, id: &str) -> Result<()> {
     connection
         .execute("DELETE FROM radio_stations WHERE id = ?1", params![id])

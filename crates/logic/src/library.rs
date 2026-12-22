@@ -62,6 +62,7 @@ impl Shelf {
         }
     }
 
+    /// The place of the shelf in an array with one entry for each.
     pub fn slot(self) -> usize {
         match self {
             Self::Streaming => 0,
@@ -89,6 +90,7 @@ pub struct Starred {
 }
 
 impl Starred {
+    /// When each favorite was made, read once and kept until the rows change.
     pub fn dates(&self) -> &Dates {
         self.dates.get_or_init(|| Dates {
             tracks: dated(
@@ -128,6 +130,7 @@ impl Dates {
         }
     }
 
+    /// Whether any favorite of `part` is dated.
     pub fn any(&self, part: LibraryPart) -> bool {
         match part {
             LibraryPart::Tracks => !self.tracks.is_empty(),
@@ -136,6 +139,7 @@ impl Dates {
     }
 }
 
+/// The rows of one part as the provider answered, or why it did not.
 pub enum Landed {
     Tracks(anyhow::Result<Vec<Track>>),
     Playlists(anyhow::Result<Vec<Playlist>>),
@@ -354,6 +358,7 @@ impl LibraryPart {
         self.label()
     }
 
+    /// What a log line calls the part.
     pub fn label(self) -> &'static str {
         match self {
             Self::Tracks => "songs",
@@ -364,6 +369,7 @@ impl LibraryPart {
     }
 }
 
+/// A part that failed to load and why.
 pub struct Problem {
     pub part: LibraryPart,
     pub reason: String,
@@ -564,6 +570,7 @@ fn hashed<K: ?Sized + Hash>(key: &K) -> u64 {
     hasher.finish()
 }
 
+/// How far a shelf has loaded.
 pub enum LibraryState {
     Empty,
     Loading,

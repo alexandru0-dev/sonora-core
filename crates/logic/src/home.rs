@@ -35,6 +35,7 @@ pub const ADDED_PLACE: usize = 1;
 pub const RELEASES_TITLE: &str = "nav-releases";
 pub const EDITORS_TITLE: &str = "nav-new";
 
+/// Whether a card has nothing to show yet, as a playlist does that came without its name.
 pub fn blank(item: &GenreItem) -> bool {
     match item {
         GenreItem::Playlist(playlist) => playlist.name.is_empty(),
@@ -42,6 +43,7 @@ pub fn blank(item: &GenreItem) -> bool {
     }
 }
 
+/// The shelves without their blank cards, and without the shelves that leaves empty.
 pub fn pruned(sections: &[GenreSection]) -> Vec<GenreSection> {
     sections
         .iter()
@@ -86,6 +88,8 @@ pub fn editors_shelf(detail: GenreDetail) -> Option<GenreSection> {
     })
 }
 
+/// A mix of the library for a provider that picks nothing itself: the latest songs, some at random
+/// and some by artists not among them yet. The same `seed` gives the same mix.
 pub fn mixed_tracks(tracks: &[Track], seed: u64) -> Vec<Track> {
     let mut random = fastrand::Rng::with_seed(seed);
     let mut selected = tracks

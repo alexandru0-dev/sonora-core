@@ -119,6 +119,7 @@ impl Withheld {
     }
 }
 
+/// What stands at the top of an album or playlist page.
 pub struct Header {
     pub kind: Collection,
     /// What kind of release an album is, `None` for a playlist.

@@ -8,6 +8,7 @@ use music::{LyricsHit, LyricsProvider, LyricsQuery, Track, TrackId, TrackKey};
 
 use crate::lyrics::ordered_with_romanizer;
 
+/// What a lyrics panel has to show for the song playing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LyricsState {
     Idle,
@@ -18,6 +19,7 @@ pub enum LyricsState {
     Failed(String),
 }
 
+/// Puts the sheet on screen back in front after a new ranking, and says whether it is still there.
 pub fn keep_displayed_first(hits: &mut Vec<LyricsHit>, displayed: Option<&LyricsHit>) -> bool {
     let Some(index) =
         displayed.and_then(|displayed| hits.iter().position(|hit| same(hit, displayed)))
@@ -29,6 +31,7 @@ pub fn keep_displayed_first(hits: &mut Vec<LyricsHit>, displayed: Option<&Lyrics
     true
 }
 
+/// Whether two hits are the same sheet from the same source.
 pub fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
     left.source == right.source
         && left.title == right.title
@@ -183,6 +186,7 @@ pub fn unchanged(now: &music::Lyrics, then: &music::Lyrics) -> bool {
     }
 }
 
+/// What a panel shows for ranked `hits`.
 pub fn state_for(hits: &[LyricsHit], instrumental: bool) -> LyricsState {
     match (hits.is_empty(), instrumental) {
         (false, _) => LyricsState::Ready,
@@ -202,6 +206,7 @@ pub fn station_query(track: &Track) -> Option<LyricsQuery> {
     })
 }
 
+/// What the lyrics sources are asked about `track`, with its `key` where its provider has lyrics.
 pub fn query_for(track: &Track, key: Option<TrackKey>) -> LyricsQuery {
     LyricsQuery {
         title: track.name.clone(),

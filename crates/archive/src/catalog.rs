@@ -189,6 +189,7 @@ impl CatalogBackend for ApiBackend {
     }
 }
 
+/// The latest answers of one kind. Several callers asking for the same id share one read.
 pub struct CatalogCache<T> {
     cache: Cache<String, Arc<T>>,
     ready: SyncCache<String, Weak<T>>,
@@ -202,6 +203,7 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
         }
     }
 
+    /// The answer for `id` when somebody still holds it or the cache does, without reading.
     pub fn peek(&self, id: &str) -> Option<Arc<T>> {
         match self.ready.get(id).and_then(|value| value.upgrade()) {
             Some(value) => Some(value),
@@ -212,6 +214,7 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
         }
     }
 
+    /// The answer for `id`, read through `load` unless it is there. A failed read is not kept.
     pub async fn load<F>(&self, id: &str, load: F) -> Result<Arc<T>>
     where
         F: Future<Output = Result<T>>,
@@ -231,6 +234,7 @@ impl<T: Send + Sync + 'static> CatalogCache<T> {
     }
 }
 
+/// Everything the page of one song shows, read together.
 pub struct SongPage {
     pub track: Track,
     /// Everyone the provider credits on the track, as [`MusicApi::credits`] answered.
@@ -241,6 +245,8 @@ pub struct SongPage {
     pub playcount: Option<u64>,
 }
 
+/// The pages of one account's provider, kept for the session so one opened again costs no request.
+/// It lives as long as the session it was made for.
 pub struct CatalogSource {
     backend: Arc<dyn CatalogBackend>,
     artists: CatalogCache<Artist>,
@@ -449,6 +455,7 @@ impl CatalogSource {
             .map(Arc::new)
     }
 
+    /// The next page of a playlist, from where the one before it ended.
     pub async fn playlist_continuation(
         &self,
         continuation: &str,

@@ -72,7 +72,7 @@ anything → agent
   and holds the tasks. Text for a listener is a Fluent key of the desktop app, never a sentence.
 - **Work that blocks says so.** `archive` blocks on sqlite and files, so its docs name it and an app
   calls it off its main thread. Code that spawns takes a `tokio::runtime::Handle`.
-- **Three apps read the same files.** A change to a table, a cache key or a serialized type has to
+- **Several apps read the same files.** A change to a table, a cache key or a serialized type has to
   read what the last release wrote.
 - **Never call the Spotify Web API.** No `reqwest` to `api.spotify.com`, no client secret, no
   `rspotify`. Spotify data comes from spclient through `spotifyapis`, and auth uses Spotify's own

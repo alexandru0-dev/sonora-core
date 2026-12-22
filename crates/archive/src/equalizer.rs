@@ -368,6 +368,8 @@ impl Profile {
         Ok(items.into_iter().filter_map(Self::read).collect())
     }
 
+    /// Reads one stored profile, dropping and logging what does not make a valid one. `None` for a
+    /// value that is no object.
     pub fn read(value: serde_json::Value) -> Option<Self> {
         let serde_json::Value::Object(mut fields) = value else {
             log::warn!(
@@ -447,6 +449,7 @@ impl Profile {
         text
     }
 
+    /// Takes in `curve` and keeps the name.
     pub fn store(&mut self, curve: &Curve) {
         self.preamp = match curve.preamp() {
             Preamp::Auto => StoredPreamp::default(),
