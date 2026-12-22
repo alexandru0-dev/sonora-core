@@ -4,7 +4,7 @@ use anyhow::{Context as _, Result};
 use async_trait::async_trait;
 use lyrics::lrc;
 use music::{Lyrics, LyricsHit, LyricsLine, LyricsProvider, LyricsQuery, LyricsWord, Voice};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 
 const SOURCE: &str = "LrcLib";
 /// How far a lyricsfile's lines may start from those of the LRC in the same entry before the LRC
@@ -62,7 +62,7 @@ impl Found {
 
 #[derive(Deserialize)]
 struct LyricsFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     lines: Vec<FileLine>,
 }
 
@@ -71,7 +71,7 @@ struct FileLine {
     text: String,
     start_ms: u64,
     end_ms: Option<u64>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_default")]
     words: Vec<FileWord>,
 }
 
@@ -236,6 +236,12 @@ fn worded(words: Vec<FileWord>) -> Option<Vec<LyricsWord>> {
     (!words.is_empty()).then_some(words)
 }
 
+fn null_default<'de, D: Deserializer<'de>, T: Deserialize<'de> + Default>(
+    input: D,
+) -> Result<T, D::Error> {
+    Ok(Option::deserialize(input)?.unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +313,18 @@ mod tests {
         assert_eq!(lines.len(), 2);
         assert_eq!(lines[0].end, Some(Duration::from_millis(11_970)));
         assert_eq!(lines[1].start, Duration::from_millis(24_160));
+    }
+
+    #[test]
+    fn a_lyricsfile_line_with_null_words_still_parses() {
+        let lines = filed(
+            "lines:\n- text: 'Birds flying high'\n  start_ms: 5590\n  end_ms: 13350\n  words: null\n- text: 'Sun in the sky'\n  start_ms: 13350\n  end_ms: 18000\n",
+        )
+        .expect("a line with words: null is valid");
+
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].words.is_none());
+        assert_eq!(lines[0].text, "Birds flying high");
     }
 
     #[test]
