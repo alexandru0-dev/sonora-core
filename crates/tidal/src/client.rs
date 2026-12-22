@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result, bail};
@@ -178,6 +178,8 @@ struct Inner {
     /// Tidal has refused the session for good, which is what `alive` reports so the app can
     /// send the listener back to sign in.
     revoked: AtomicBool,
+    /// The TIDAL Connect receiver worker, opened lazily on first `MusicApi::connect` call.
+    connect: OnceLock<Arc<music::connect::Connect>>,
 }
 
 /// What a call sends in its body.
@@ -238,8 +240,17 @@ impl TidalClient {
                 generation: AtomicU64::new(generation.unwrap_or(UNSTORED)),
                 portraits: Mutex::new(HashMap::new()),
                 revoked: AtomicBool::new(false),
+                connect: OnceLock::new(),
             }),
         }
+    }
+
+    /// Starts the TIDAL Connect worker on the current Tokio runtime. Called once when an online
+    /// session opens, never on GPUI's main thread.
+    pub(crate) fn open_connect(&self) {
+        self.inner
+            .connect
+            .get_or_init(|| crate::connect::open(self.inner.http.clone()));
     }
 
     /// Checks the session with Tidal, renewing the token first when it is about to run out,
@@ -1206,6 +1217,10 @@ impl TidalClient {
 
 #[async_trait]
 impl MusicApi for TidalClient {
+    fn connect(&self) -> Option<Arc<music::connect::Connect>> {
+        self.inner.connect.get().cloned()
+    }
+
     /// False once Tidal has refused the session, so the app sends the listener back to sign in
     /// rather than reporting every track as unplayable.
     fn alive(&self) -> bool {

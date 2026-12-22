@@ -1,0 +1,1473 @@
+//! TIDAL Connect receiver reimplementation (modeled after `tidal-connect-ng`).
+//!
+//! Advertises Sonora on the local network via mDNS (`_tidalconnect._tcp`), accepts secure
+//! WebSocket connections from official TIDAL apps using a user-supplied device certificate PEM,
+//! and translates TIDAL Connect session, queue, playback, and volume commands into Sonora's
+//! [`music::connect::Connect`] channel.
+
+mod device;
+mod mdns;
+mod queue;
+mod server;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use futures::future::BoxFuture;
+use music::connect::{
+    Command, Connect, Event, Invite, Mode, Naming, Repeat, Request, Roster, Shuffle, Snapshot,
+    Start,
+};
+use serde_json::{Value, json};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::time::Instant;
+
+use self::device::{device_id, device_name};
+use self::mdns::MdnsAdvertisement;
+use self::queue::{
+    CloudError, NavReport, QueueItem, QueueServerInfo, QueueWindow, delete_cloud_active_before,
+    fetch_cloud_window, put_cloud_repeat, put_cloud_shuffle, repeat_from_wire,
+};
+use self::server::{DEFAULT_PORT, ServerEvent, WssServer};
+
+const RESULT_SUCCESS: i32 = 0;
+const RESULT_NO_MORE_ITEMS: i32 = 1001;
+const RESULT_ILLEGAL_STATE: i32 = 1002;
+const RESULT_SUPERSEDED: i32 = 1003;
+const RESULT_CANCELLED: i32 = 1004;
+const RESULT_INVALID_ITEMS: i32 = 1097;
+const ERROR_NO_SESSION: i32 = 1101;
+const ERROR_INVALID_SESSION_ID: i32 = 1102;
+const ERROR_QUEUE_NETWORK: i32 = 1011;
+const ERROR_QUEUE_SERVER: i32 = 1012;
+
+/// How often the receiver pushes playback progress while a TIDAL app is connected and playing.
+const PROGRESS_TICK: Duration = Duration::from_secs(1);
+/// Minimum volume delta that triggers a `notifyDeviceStatusChanged` broadcast.
+const VOLUME_EPSILON: f32 = 0.005;
+/// Commands allowed on a freshly opened socket before a session is started or resumed.
+const NON_BLOCKING_COMMANDS: [&str; 4] = [
+    "startSession",
+    "resumeSession",
+    "endSession",
+    "notifySessionError",
+];
+
+/// Starts the TIDAL Connect worker, idle until enabled and given a device certificate PEM.
+pub(crate) fn open(http: reqwest::Client) -> Arc<Connect> {
+    let id = device_id();
+    let (connect, requests, out) = Connect::new(id.clone());
+    tokio::spawn(Worker::new(id, http, out).run(requests));
+    Arc::new(connect.without_jams().with_certificate())
+}
+
+/// Active casting session shared by one or more connected TIDAL app sockets.
+struct Session {
+    id: String,
+    credential: String,
+    sockets: Vec<u32>,
+}
+
+impl Session {
+    fn new(credential: String) -> Self {
+        Self {
+            id: fastrand::u32(1..=u32::MAX).to_string(),
+            credential,
+            sockets: Vec::new(),
+        }
+    }
+
+    fn bind(&mut self, socket_id: u32) {
+        if !self.sockets.contains(&socket_id) {
+            self.sockets.push(socket_id);
+        }
+    }
+
+    fn unbind(&mut self, socket_id: u32) {
+        self.sockets.retain(|&id| id != socket_id);
+    }
+}
+
+/// Pending request awaiting a cloud or local queue window response.
+struct PendingLoad {
+    socket_id: u32,
+    request_id: Option<i64>,
+    window: QueueWindow,
+    /// When set, the reason to broadcast via `notifyQueueItemsChanged` once the mutation lands.
+    notify_reason: Option<&'static str>,
+}
+
+/// Result of an in-flight async cloud queue operation.
+struct CloudLoadOutcome {
+    window_id: u32,
+    notify_reason: Option<&'static str>,
+    result: std::result::Result<(Vec<QueueItem>, bool, bool), CloudError>,
+}
+
+type CloudLoadFuture = BoxFuture<'static, CloudLoadOutcome>;
+
+struct Worker {
+    device_id: String,
+    http: reqwest::Client,
+    out: UnboundedSender<Event>,
+    mode: Mode,
+    name: String,
+    cert_path: Option<PathBuf>,
+    server: Option<WssServer>,
+    server_events: Option<UnboundedReceiver<ServerEvent>>,
+    mdns: Option<MdnsAdvertisement>,
+    /// Sockets that have opened but not yet joined/resumed a session.
+    blocking_sockets: HashSet<u32>,
+    /// All currently connected socket IDs.
+    connected_sockets: HashSet<u32>,
+    session: Option<Session>,
+    /// Cloud queue server info from the casting app (`None` for local queues).
+    queue_server: Option<QueueServerInfo>,
+    active_window: Option<QueueWindow>,
+    pending_load: Option<PendingLoad>,
+    cloud_load: Option<CloudLoadFuture>,
+    reload_on_server_info: bool,
+    /// Latest local playback snapshot reported by Sonora.
+    now: Option<Arc<Snapshot>>,
+    /// Volume and mute state reported to TIDAL apps.
+    volume: f32,
+    muted: bool,
+    /// Last published track id/uid so we know when to emit `notifyMediaChanged`.
+    last_media_key: Option<(String, String)>,
+    /// Last `notifyPlayerStatusChanged` state string.
+    last_player_state: String,
+    /// Last progress tick instant.
+    next_tick: Option<Instant>,
+}
+
+impl Worker {
+    fn new(device_id: String, http: reqwest::Client, out: UnboundedSender<Event>) -> Self {
+        Self {
+            device_id,
+            http,
+            out,
+            mode: Mode::Off,
+            name: device_name(&Naming::default()),
+            cert_path: None,
+            server: None,
+            server_events: None,
+            mdns: None,
+            blocking_sockets: HashSet::new(),
+            connected_sockets: HashSet::new(),
+            session: None,
+            queue_server: None,
+            active_window: None,
+            pending_load: None,
+            cloud_load: None,
+            reload_on_server_info: false,
+            now: None,
+            volume: 1.0,
+            muted: false,
+            last_media_key: None,
+            last_player_state: "IDLE".to_owned(),
+            next_tick: None,
+        }
+    }
+
+    async fn run(mut self, mut requests: UnboundedReceiver<Request>) {
+        loop {
+            tokio::select! {
+                req = requests.recv() => {
+                    let Some(req) = req else { break };
+                    self.handle_request(req).await;
+                }
+                ev = recv_server_event(self.server_events.as_mut()) => {
+                    match ev {
+                        Some(event) => self.handle_server_event(event),
+                        None => self.stop_receiver(),
+                    }
+                }
+                outcome = poll_cloud_load(self.cloud_load.as_mut()) => {
+                    self.cloud_load = None;
+                    self.finish_cloud_load(outcome);
+                }
+                () = wait_until(self.next_tick) => {
+                    self.on_progress_tick();
+                }
+            }
+        }
+        self.stop_receiver();
+    }
+
+    async fn handle_request(&mut self, request: Request) {
+        match request {
+            Request::Mode(mode) => {
+                if self.mode == mode {
+                    return;
+                }
+                self.mode = mode;
+                if mode == Mode::Publish {
+                    self.start_receiver().await;
+                } else {
+                    self.stop_receiver();
+                    self.out.send(Event::Roster(Roster::default())).ok();
+                }
+            }
+            Request::Rename(naming) => {
+                let name = device_name(&naming);
+                if self.name != name {
+                    self.name = name;
+                    if let Some(mdns) = self.mdns.as_mut()
+                        && let Err(error) = mdns.rename(self.name.clone())
+                    {
+                        log::warn!("tidal: connect: cannot rename mdns service: {error:#}");
+                    }
+                }
+            }
+            Request::Certificate(path) => {
+                if self.cert_path == path {
+                    return;
+                }
+                self.cert_path = path;
+                if self.mode == Mode::Publish {
+                    self.stop_receiver();
+                    self.start_receiver().await;
+                }
+            }
+            Request::Publish(snapshot) => self.on_publish(snapshot),
+            Request::Peek(_) => {
+                self.out.send(Event::Invite(None::<Invite>)).ok();
+            }
+            Request::Join(_) | Request::Start => {
+                self.out.send(Event::JamFailed).ok();
+            }
+            Request::Leave => {
+                self.out.send(Event::LeaveFailed).ok();
+            }
+            Request::Transfer(_)
+            | Request::Control(_, _)
+            | Request::Jump { .. }
+            | Request::Kick(_) => {}
+        }
+    }
+
+    async fn start_receiver(&mut self) {
+        if self.server.is_some() {
+            return;
+        }
+        let cert_path = self
+            .cert_path
+            .clone()
+            .or_else(|| std::env::var_os("TIDAL_CONNECT_CERTIFICATE").map(PathBuf::from));
+        let Some(cert_path) = cert_path else {
+            log::info!(
+                "tidal: connect: no device certificate configured; choose a PEM file in Settings to advertise"
+            );
+            return;
+        };
+
+        let (server, events) = match WssServer::start(&cert_path, DEFAULT_PORT).await {
+            Ok(started) => started,
+            Err(error) => {
+                log::warn!("tidal: connect: cannot start wss server: {error:#}");
+                return;
+            }
+        };
+        let port = server.port();
+        let mdns = match MdnsAdvertisement::start(self.device_id.clone(), port, self.name.clone()) {
+            Ok(mdns) => mdns,
+            Err(error) => {
+                log::warn!("tidal: connect: cannot advertise over mdns: {error:#}");
+                return;
+            }
+        };
+        self.server = Some(server);
+        self.server_events = Some(events);
+        self.mdns = Some(mdns);
+    }
+
+    fn stop_receiver(&mut self) {
+        self.mdns = None;
+        self.server = None;
+        self.server_events = None;
+        self.blocking_sockets.clear();
+        self.connected_sockets.clear();
+        self.session = None;
+        self.clear_queue();
+        self.next_tick = None;
+    }
+
+    fn clear_queue(&mut self) {
+        self.queue_server = None;
+        self.active_window = None;
+        self.pending_load = None;
+        self.cloud_load = None;
+        self.reload_on_server_info = false;
+        self.last_media_key = None;
+        self.last_player_state = "IDLE".to_owned();
+    }
+
+    // --- WebSocket server events -----------------------------------------------------------
+
+    fn handle_server_event(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::Open(socket_id) => {
+                self.connected_sockets.insert(socket_id);
+                self.blocking_sockets.insert(socket_id);
+            }
+            ServerEvent::Close {
+                socket_id,
+                server_initiated,
+            } => {
+                self.connected_sockets.remove(&socket_id);
+                self.blocking_sockets.remove(&socket_id);
+                if !server_initiated && let Some(session) = self.session.as_mut() {
+                    session.unbind(socket_id);
+                }
+                self.refresh_tick();
+            }
+            ServerEvent::Packet(socket_id, packet) => {
+                let command = packet["command"].as_str().unwrap_or_default();
+                if self.is_blocked(socket_id, command) {
+                    log::debug!("tidal: connect: blocking {socket_id}:{command}");
+                    return;
+                }
+                log::debug!("tidal: connect: received {socket_id}:{command}");
+                self.dispatch_command(socket_id, command, &packet);
+            }
+        }
+    }
+
+    fn is_blocked(&self, socket_id: u32, command: &str) -> bool {
+        self.blocking_sockets.contains(&socket_id) && !NON_BLOCKING_COMMANDS.contains(&command)
+    }
+
+    fn dispatch_command(&mut self, socket_id: u32, command: &str, packet: &Value) {
+        match command {
+            "startSession" => self.cmd_start_session(socket_id, packet),
+            "resumeSession" => self.cmd_resume_session(socket_id, packet),
+            "endSession" => self.cmd_end_session(socket_id, packet),
+            "loadCloudQueue" | "loadLocalQueue" => self.cmd_load_queue(socket_id, packet),
+            "respondQueueItems" => self.cmd_respond_queue_items(socket_id, packet),
+            "next" => self.cmd_navigate(socket_id, packet, true),
+            "previous" => self.cmd_navigate(socket_id, packet, false),
+            "selectQueueItem" => self.cmd_select_queue_item(socket_id, packet),
+            "refreshQueue" => self.cmd_refresh_queue(socket_id, packet),
+            "setRepeatMode" => self.cmd_set_repeat_mode(socket_id, packet),
+            "setShuffle" => self.cmd_set_shuffle(socket_id, packet),
+            "updateServerInfo" => self.cmd_update_server_info(socket_id, packet),
+            "play" => self.cmd_play(socket_id, packet),
+            "pause" => self.cmd_pause(socket_id, packet),
+            "stop" => self.cmd_stop(socket_id, packet),
+            "seek" => self.cmd_seek(socket_id, packet),
+            "setVolume" => self.cmd_set_volume(socket_id, packet),
+            "setMute" => self.cmd_set_mute(socket_id, packet),
+            "loadMedia" => {}
+            other => {
+                log::debug!("tidal: connect: ignoring unknown command \"{other}\"");
+            }
+        }
+    }
+
+    // --- Session commands ------------------------------------------------------------------
+
+    fn cmd_start_session(&mut self, socket_id: u32, packet: &Value) {
+        let credential = packet["sessionCredential"].as_str().unwrap_or_default();
+        if let Some(session) = self.session.as_mut() {
+            if session.credential == credential {
+                // Join existing session.
+                session.bind(socket_id);
+                let sid = session.id.clone();
+                self.blocking_sockets.remove(&socket_id);
+                self.send_unicast(
+                    socket_id,
+                    &json!({
+                        "command": "notifySessionStarted",
+                        "sessionId": sid,
+                        "joined": true,
+                    }),
+                );
+                self.send_status_snapshot(Some(socket_id));
+                self.refresh_tick();
+                return;
+            }
+            // Switch session: end previous sockets and purge queue.
+            let old_sid = session.id.clone();
+            let old_sockets = session.sockets.clone();
+            self.clear_queue();
+            for old in old_sockets {
+                self.notify_ended_and_close(old, &old_sid, false);
+            }
+        }
+
+        let mut session = Session::new(credential.to_owned());
+        session.bind(socket_id);
+        let sid = session.id.clone();
+        self.session = Some(session);
+        self.blocking_sockets.remove(&socket_id);
+        self.send_unicast(
+            socket_id,
+            &json!({
+                "command": "notifySessionStarted",
+                "sessionId": sid,
+                "joined": false,
+            }),
+        );
+        self.send_device_status(Some(socket_id));
+        self.refresh_tick();
+    }
+
+    fn cmd_resume_session(&mut self, socket_id: u32, packet: &Value) {
+        let wanted = packet["sessionId"].as_str().unwrap_or_default();
+        let Some(session) = self.session.as_mut() else {
+            self.notify_session_error(socket_id, "resumeSession", ERROR_NO_SESSION);
+            return;
+        };
+        if session.id != wanted {
+            self.notify_session_error(socket_id, "resumeSession", ERROR_INVALID_SESSION_ID);
+            return;
+        }
+        session.bind(socket_id);
+        let sid = session.id.clone();
+        self.blocking_sockets.remove(&socket_id);
+        self.send_unicast(
+            socket_id,
+            &json!({
+                "command": "notifySessionResumed",
+                "sessionId": sid,
+            }),
+        );
+        self.send_status_snapshot(Some(socket_id));
+        self.refresh_tick();
+    }
+
+    fn cmd_end_session(&mut self, socket_id: u32, packet: &Value) {
+        let wanted = packet["sessionId"].as_str().unwrap_or_default();
+        let stop_casting = packet["stopCasting"].as_bool().unwrap_or(false);
+        let Some(session) = self.session.as_mut() else {
+            self.notify_session_error(socket_id, "endSession", ERROR_NO_SESSION);
+            return;
+        };
+        if session.id != wanted {
+            self.notify_session_error(socket_id, "endSession", ERROR_INVALID_SESSION_ID);
+            return;
+        }
+        if !stop_casting {
+            session.unbind(socket_id);
+            let sid = session.id.clone();
+            self.notify_ended_and_close(socket_id, &sid, true);
+            self.refresh_tick();
+            return;
+        }
+        let sid = session.id.clone();
+        let sockets = session.sockets.clone();
+        self.session = None;
+        self.clear_queue();
+        self.out.send(Event::Command(Command::Pause)).ok();
+        for sock in sockets {
+            self.notify_ended_and_close(sock, &sid, false);
+        }
+        self.refresh_tick();
+    }
+
+    // --- Queue commands --------------------------------------------------------------------
+
+    fn cmd_load_queue(&mut self, socket_id: u32, packet: &Value) {
+        self.cancel_pending_load(RESULT_CANCELLED);
+        self.active_window = None;
+        self.reload_on_server_info = false;
+
+        let current = QueueItem::from_local(&packet["currentMediaInfo"]);
+        let position_ms = packet["position"].as_u64().unwrap_or(0);
+        let autoplay = packet["autoplay"].as_bool().unwrap_or(false);
+
+        let info = &packet["queueInfo"];
+        let queue_id = info["queueId"].as_str().unwrap_or_default().to_owned();
+        let repeat = repeat_from_wire(info["repeatMode"].as_str().unwrap_or("OFF"));
+        let shuffled = info["shuffled"].as_bool().unwrap_or(false);
+        let max_before = info["maxBeforeSize"]
+            .as_u64()
+            .map_or(queue::MAX_WINDOW_SIZE, |v| v as usize);
+        let max_after = info["maxAfterSize"]
+            .as_u64()
+            .map_or(queue::MAX_WINDOW_SIZE, |v| v as usize);
+
+        let window = QueueWindow::new(
+            queue_id,
+            repeat,
+            shuffled,
+            max_before,
+            max_after,
+            current.clone(),
+        );
+
+        if !packet["queueServerInfo"].is_null() {
+            self.queue_server = Some(QueueServerInfo::from_json(&packet["queueServerInfo"]));
+        } else {
+            self.queue_server = None;
+        }
+
+        // Start playback of the current track immediately in Sonora.
+        self.start_in_sonora(&current, position_ms, autoplay, repeat, shuffled);
+
+        // Broadcast initial queue, media, and player status to TIDAL apps.
+        self.notify_queue_items_changed(&window, "REPEAT_MODE_CHANGED", None);
+        self.notify_queue_items_changed(&window, "SHUFFLE_CHANGED", None);
+        self.notify_queue_changed(&window, None);
+        self.notify_media_changed(&current);
+        let initial_state = match autoplay {
+            true => "BUFFERING",
+            false => "PAUSED",
+        };
+        self.last_player_state = initial_state.to_owned();
+        self.send_multicast(
+            &json!({
+                "command": "notifyPlayerStatusChanged",
+                "playerState": initial_state,
+                "progress": position_ms,
+                "duration": current.duration_ms,
+            }),
+            None,
+        );
+
+        let request_id = packet["requestId"].as_i64();
+        self.begin_window_load(socket_id, request_id, window, None);
+    }
+
+    fn cmd_respond_queue_items(&mut self, socket_id: u32, packet: &Value) {
+        let Some(mut pending) = self.pending_load.take() else {
+            self.send_request_result(
+                socket_id,
+                packet["requestId"].as_i64(),
+                RESULT_ILLEGAL_STATE,
+            );
+            return;
+        };
+        let queue_req_id = packet["queueRequestId"].as_u64().unwrap_or(0) as u32;
+        if queue_req_id != pending.window.id {
+            self.pending_load = Some(pending);
+            self.send_request_result(socket_id, packet["requestId"].as_i64(), RESULT_CANCELLED);
+            return;
+        }
+        let Some(arr) = packet["mediaInfos"].as_array() else {
+            self.pending_load = Some(pending);
+            self.send_request_result(
+                socket_id,
+                packet["requestId"].as_i64(),
+                RESULT_INVALID_ITEMS,
+            );
+            return;
+        };
+        let items: Vec<QueueItem> = arr.iter().map(QueueItem::from_local).collect();
+        let has_begin = packet["hasBegin"].as_bool().unwrap_or(false);
+        let has_end = packet["hasEnd"].as_bool().unwrap_or(false);
+        self.send_request_result(socket_id, packet["requestId"].as_i64(), RESULT_SUCCESS);
+        if pending.window.store_items(items, has_begin, has_end) {
+            self.apply_loaded_window(pending);
+        } else if let Some(req_id) = pending.request_id {
+            self.send_request_result(pending.socket_id, Some(req_id), RESULT_INVALID_ITEMS);
+        }
+    }
+
+    fn cmd_navigate(&mut self, socket_id: u32, packet: &Value, forward: bool) {
+        let req_id = packet["requestId"].as_i64();
+        let (queue_id, target, report, deleted) = {
+            let Some(window) = self.active_window.as_mut() else {
+                self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+                return;
+            };
+            let (target, report, deleted) = match forward {
+                true => window.next(),
+                false => {
+                    let (item, rep) = window.previous();
+                    (item, rep, false)
+                }
+            };
+            (window.queue_id.clone(), target, report, deleted)
+        };
+        if deleted && let Some(item) = target.as_ref() {
+            self.spawn_delete_active(&queue_id, &item.item_id);
+        }
+        if let Some(item) = target {
+            self.last_media_key = Some((item.item_id.clone(), item.media_id.clone()));
+            self.notify_media_changed(&item);
+            let cmd = match forward {
+                true => Command::Next,
+                false => Command::Previous,
+            };
+            self.out.send(Event::Command(cmd)).ok();
+        }
+        let code = match report {
+            NavReport::Ok | NavReport::OkPrefetch => RESULT_SUCCESS,
+            NavReport::Begin | NavReport::End => RESULT_NO_MORE_ITEMS,
+            NavReport::NotLoaded | NavReport::Exhausted => RESULT_ILLEGAL_STATE,
+        };
+        self.send_request_result(socket_id, req_id, code);
+        if report == NavReport::OkPrefetch
+            && let Some(window) = self.active_window.as_ref()
+        {
+            let next_win = window.next_window(window.current.clone());
+            self.begin_window_load(socket_id, None, next_win, None);
+        }
+    }
+
+    fn cmd_select_queue_item(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        if self.active_window.is_none() && self.pending_load.is_none() {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        }
+        let media = QueueItem::from_local(&packet["mediaInfo"]);
+        let item_id = media.item_id.clone();
+
+        let selected_hit = self.active_window.as_mut().and_then(|window| {
+            let (selected, report, deleted) = window.select(&item_id);
+            let item = selected?;
+            let next_win =
+                (report == NavReport::OkPrefetch).then(|| window.next_window(item.clone()));
+            Some((window.queue_id.clone(), item, deleted, next_win))
+        });
+        if let Some((queue_id, item, deleted, next_win)) = selected_hit {
+            if deleted {
+                self.spawn_delete_active(&queue_id, &item.item_id);
+            }
+            self.last_media_key = Some((item.item_id.clone(), item.media_id.clone()));
+            self.notify_media_changed(&item);
+            self.out
+                .send(Event::Command(Command::SelectQueue(item.item_id)))
+                .ok();
+            self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+            if let Some(next_win) = next_win {
+                self.begin_window_load(socket_id, None, next_win, None);
+            }
+            return;
+        }
+
+        // Selected item is outside the loaded window: start it directly and reload around it.
+        let (repeat, shuffled) = self
+            .current_window()
+            .map_or((Repeat::Off, false), |w| (w.repeat, w.shuffled));
+        let playing = self.now.as_ref().is_none_or(|s| s.playing);
+        self.start_in_sonora(&media, 0, playing, repeat, shuffled);
+        self.notify_media_changed(&media);
+
+        if let Some(base) = self.current_window().cloned() {
+            self.cancel_pending_load(RESULT_SUPERSEDED);
+            self.active_window = None;
+            let next_win = base.next_window(media);
+            self.begin_window_load(socket_id, req_id, next_win, None);
+        } else {
+            self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+        }
+    }
+
+    fn cmd_refresh_queue(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        let Some(base) = self.current_window().cloned() else {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        };
+        self.cancel_pending_load(RESULT_SUPERSEDED);
+        self.active_window = None;
+        let next_win = base.next_window(base.current.clone());
+        self.notify_queue_items_changed(&next_win, "REFRESH_REQUESTED", Some(socket_id));
+        self.begin_window_load(socket_id, req_id, next_win, None);
+    }
+
+    fn cmd_set_repeat_mode(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        let Some(base) = self.current_window().cloned() else {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        };
+        let mode = repeat_from_wire(packet["repeatMode"].as_str().unwrap_or("OFF"));
+        self.out.send(Event::Command(Command::Repeat(mode))).ok();
+        if self.active_window.is_some() && base.repeat == mode {
+            self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+            return;
+        }
+        self.cancel_pending_load(RESULT_SUPERSEDED);
+        self.active_window = None;
+        let mut next_win = base.next_window(base.current.clone());
+        next_win.repeat = mode;
+        if let Some(server) = self.queue_server.clone() {
+            let http = self.http.clone();
+            let win_clone = next_win.clone();
+            self.pending_load = Some(PendingLoad {
+                socket_id,
+                request_id: req_id,
+                window: next_win,
+                notify_reason: Some("REPEAT_MODE_CHANGED"),
+            });
+            self.cloud_load = Some(Box::pin(async move {
+                let result = match put_cloud_repeat(&http, &server, &win_clone.queue_id, mode).await
+                {
+                    Ok(()) => fetch_cloud_window(&http, &server, &win_clone).await,
+                    Err(err) => Err(err),
+                };
+                CloudLoadOutcome {
+                    window_id: win_clone.id,
+                    notify_reason: Some("REPEAT_MODE_CHANGED"),
+                    result,
+                }
+            }));
+        } else {
+            self.notify_queue_items_changed(&next_win, "REPEAT_MODE_CHANGED", None);
+            self.begin_window_load(socket_id, req_id, next_win, None);
+        }
+    }
+
+    fn cmd_set_shuffle(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        let Some(base) = self.current_window().cloned() else {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        };
+        let shuffle = packet["shuffle"].as_bool().unwrap_or(false);
+        self.out
+            .send(Event::Command(Command::Shuffle(Shuffle::from(shuffle))))
+            .ok();
+        if self.active_window.is_some() && base.shuffled == shuffle {
+            self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+            return;
+        }
+        self.cancel_pending_load(RESULT_SUPERSEDED);
+        self.active_window = None;
+        let mut next_win = base.next_window(base.current.clone());
+        next_win.shuffled = shuffle;
+        if let Some(server) = self.queue_server.clone() {
+            let http = self.http.clone();
+            let win_clone = next_win.clone();
+            self.pending_load = Some(PendingLoad {
+                socket_id,
+                request_id: req_id,
+                window: next_win,
+                notify_reason: Some("SHUFFLE_CHANGED"),
+            });
+            self.cloud_load = Some(Box::pin(async move {
+                let result =
+                    match put_cloud_shuffle(&http, &server, &win_clone.queue_id, shuffle).await {
+                        Ok(()) => fetch_cloud_window(&http, &server, &win_clone).await,
+                        Err(err) => Err(err),
+                    };
+                CloudLoadOutcome {
+                    window_id: win_clone.id,
+                    notify_reason: Some("SHUFFLE_CHANGED"),
+                    result,
+                }
+            }));
+        } else {
+            self.notify_queue_items_changed(&next_win, "SHUFFLE_CHANGED", None);
+            self.begin_window_load(socket_id, req_id, next_win, None);
+        }
+    }
+
+    fn cmd_update_server_info(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        if self.active_window.is_none() && self.pending_load.is_none() {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        }
+        if !packet["queueServerInfo"].is_null() {
+            self.queue_server = Some(QueueServerInfo::from_json(&packet["queueServerInfo"]));
+            if self.reload_on_server_info
+                && let Some(pending) = self.pending_load.take()
+            {
+                self.reload_on_server_info = false;
+                self.begin_window_load(
+                    pending.socket_id,
+                    pending.request_id,
+                    pending.window,
+                    pending.notify_reason,
+                );
+            }
+        }
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    // --- Playback & volume commands --------------------------------------------------------
+
+    fn cmd_play(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        if self.session.is_none() {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        }
+        self.out.send(Event::Command(Command::Play)).ok();
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    fn cmd_pause(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        if self.session.is_none() {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        }
+        self.out.send(Event::Command(Command::Pause)).ok();
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    fn cmd_stop(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        if self.session.is_none() {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        }
+        self.out.send(Event::Command(Command::Pause)).ok();
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    fn cmd_seek(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        if self.session.is_none() {
+            self.send_request_result(socket_id, req_id, RESULT_ILLEGAL_STATE);
+            return;
+        }
+        let pos_ms = packet["position"].as_u64().unwrap_or(0);
+        self.out
+            .send(Event::Command(Command::Seek(Duration::from_millis(pos_ms))))
+            .ok();
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    fn cmd_set_volume(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        let level = (packet["level"].as_f64().unwrap_or(self.volume as f64) as f32).clamp(0.0, 1.0);
+        self.volume = level;
+        if self.muted && level > 0.0 {
+            self.muted = false;
+        }
+        self.out.send(Event::Command(Command::Volume(level))).ok();
+        if self.session.is_some() {
+            self.send_device_status(Some(socket_id));
+        }
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    fn cmd_set_mute(&mut self, socket_id: u32, packet: &Value) {
+        let req_id = packet["requestId"].as_i64();
+        self.muted = packet["mute"].as_bool().unwrap_or(false);
+        let applied = match self.muted {
+            true => 0.0,
+            false => self.volume,
+        };
+        self.out.send(Event::Command(Command::Volume(applied))).ok();
+        if self.session.is_some() {
+            self.send_device_status(Some(socket_id));
+        }
+        self.send_request_result(socket_id, req_id, RESULT_SUCCESS);
+    }
+
+    // --- Queue loading helpers -------------------------------------------------------------
+
+    fn begin_window_load(
+        &mut self,
+        socket_id: u32,
+        request_id: Option<i64>,
+        window: QueueWindow,
+        notify_reason: Option<&'static str>,
+    ) {
+        if let Some(server) = self.queue_server.clone() {
+            let http = self.http.clone();
+            let win_clone = window.clone();
+            self.pending_load = Some(PendingLoad {
+                socket_id,
+                request_id,
+                window,
+                notify_reason,
+            });
+            self.cloud_load = Some(Box::pin(async move {
+                let result = fetch_cloud_window(&http, &server, &win_clone).await;
+                CloudLoadOutcome {
+                    window_id: win_clone.id,
+                    notify_reason,
+                    result,
+                }
+            }));
+        } else {
+            let req = json!({
+                "command": "requestQueueItems",
+                "queueRequestId": window.id,
+                "queueId": window.queue_id,
+                "itemId": window.current.item_id,
+                "beforeSize": window.max_before,
+                "afterSize": window.max_after,
+            });
+            self.pending_load = Some(PendingLoad {
+                socket_id,
+                request_id,
+                window,
+                notify_reason,
+            });
+            self.send_unicast(socket_id, &req);
+        }
+    }
+
+    fn finish_cloud_load(&mut self, outcome: CloudLoadOutcome) {
+        let Some(mut pending) = self.pending_load.take() else {
+            return;
+        };
+        if pending.window.id != outcome.window_id {
+            self.pending_load = Some(pending);
+            return;
+        }
+        match outcome.result {
+            Ok((items, has_begin, has_end)) => {
+                if let Some(reason) = outcome.notify_reason {
+                    self.notify_queue_items_changed(&pending.window, reason, None);
+                }
+                if pending.window.store_items(items, has_begin, has_end) {
+                    self.apply_loaded_window(pending);
+                } else {
+                    self.notify_queue_server_error(false, 0, "active item not found in window");
+                }
+            }
+            Err(CloudError::RefreshToken { status, body }) => {
+                self.reload_on_server_info = true;
+                let requester = pending.socket_id;
+                self.pending_load = Some(pending);
+                self.notify_queue_server_error_to(Some(requester), status, &body);
+            }
+            Err(CloudError::Fatal { status, body }) => {
+                if let Some(req_id) = pending.request_id {
+                    self.send_request_result(pending.socket_id, Some(req_id), RESULT_CANCELLED);
+                }
+                self.notify_queue_server_error(false, status, &body);
+            }
+        }
+    }
+
+    fn apply_loaded_window(&mut self, pending: PendingLoad) {
+        let (_, _, upcoming) = pending.window.to_queued_tracks();
+        if let Some(req_id) = pending.request_id {
+            self.send_request_result(pending.socket_id, Some(req_id), RESULT_SUCCESS);
+        }
+        self.active_window = Some(pending.window);
+        if !upcoming.is_empty() {
+            self.out
+                .send(Event::Command(Command::SetQueue { upcoming }))
+                .ok();
+        }
+    }
+
+    fn cancel_pending_load(&mut self, result_code: i32) {
+        self.cloud_load = None;
+        if let Some(pending) = self.pending_load.take()
+            && let Some(req_id) = pending.request_id
+        {
+            self.send_request_result(pending.socket_id, Some(req_id), result_code);
+        }
+    }
+
+    fn spawn_delete_active(&self, queue_id: &str, item_id: &str) {
+        let Some(server) = self.queue_server.clone() else {
+            return;
+        };
+        let http = self.http.clone();
+        let queue_id = queue_id.to_owned();
+        let item_id = item_id.to_owned();
+        tokio::spawn(async move {
+            let _ = delete_cloud_active_before(&http, &server, &queue_id, &item_id).await;
+        });
+    }
+
+    // --- Sonora playback bridge ------------------------------------------------------------
+
+    fn start_in_sonora(
+        &mut self,
+        current: &QueueItem,
+        position_ms: u64,
+        autoplay: bool,
+        repeat: Repeat,
+        shuffled: bool,
+    ) {
+        if current.media_id.is_empty() {
+            return;
+        }
+        self.last_media_key = Some((current.item_id.clone(), current.media_id.clone()));
+        let snapshot = Snapshot {
+            track: Some(current.to_queued_track()),
+            previous: Vec::new(),
+            upcoming: Vec::new(),
+            context: None,
+            index: None,
+            playing: autoplay,
+            position: Duration::from_millis(position_ms),
+            duration: Duration::from_millis(current.duration_ms),
+            volume: self.volume,
+            shuffle: Some(Shuffle::from(shuffled)),
+            repeat: Some(repeat),
+            stamp: Some(SystemTime::now()),
+        };
+        self.out
+            .send(Event::Command(Command::Start(Start {
+                state: Arc::new(snapshot),
+                preserve_queue: true,
+                restart: true,
+            })))
+            .ok();
+    }
+
+    fn on_publish(&mut self, snapshot: Option<Arc<Snapshot>>) {
+        let prev_vol = self.volume;
+        self.now = snapshot.clone();
+        if let Some(snap) = snapshot.as_ref() {
+            if !self.muted {
+                self.volume = snap.volume;
+            } else if snap.volume > VOLUME_EPSILON {
+                self.muted = false;
+                self.volume = snap.volume;
+            }
+        }
+        if self.session.is_none() {
+            self.refresh_tick();
+            return;
+        }
+
+        if let Some(snap) = snapshot.as_ref() {
+            if (self.volume - prev_vol).abs() > VOLUME_EPSILON {
+                self.send_device_status(None);
+            }
+            if let Some(track) = snap.track.as_ref() {
+                let key = (track.uid.clone(), track.id.clone());
+                if self.last_media_key.as_ref() != Some(&key) {
+                    self.last_media_key = Some(key);
+                    let synced = self.active_window.as_mut().and_then(|window| {
+                        let (moved, prefetch, deleted) = window.sync_to(&track.uid, &track.id);
+                        if !moved {
+                            return None;
+                        }
+                        let current = window.current.clone();
+                        let delete_active =
+                            deleted.then(|| (window.queue_id.clone(), current.item_id.clone()));
+                        let prefetch_win = prefetch.then(|| window.next_window(current.clone()));
+                        Some((current, delete_active, prefetch_win))
+                    });
+                    if let Some((current, delete_active, prefetch_win)) = synced {
+                        self.notify_media_changed(&current);
+                        if let Some((qid, iid)) = delete_active {
+                            self.spawn_delete_active(&qid, &iid);
+                        }
+                        if let Some(next_win) = prefetch_win
+                            && let Some(sock) = self.any_session_socket()
+                        {
+                            self.begin_window_load(sock, None, next_win, None);
+                        }
+                    }
+                }
+            }
+            self.broadcast_player_status(snap);
+        } else {
+            self.last_player_state = "IDLE".to_owned();
+            self.send_multicast(
+                &json!({
+                    "command": "notifyPlayerStatusChanged",
+                    "playerState": "IDLE",
+                    "progress": 0,
+                    "duration": 0,
+                }),
+                None,
+            );
+        }
+        self.refresh_tick();
+    }
+
+    fn on_progress_tick(&mut self) {
+        self.next_tick = None;
+        if self.session.is_none() || self.connected_sockets.is_empty() {
+            return;
+        }
+        if let Some(snap) = self.now.clone()
+            && snap.playing
+        {
+            self.broadcast_player_status(&snap);
+            self.next_tick = Some(Instant::now() + PROGRESS_TICK);
+        }
+    }
+
+    fn refresh_tick(&mut self) {
+        let should_tick = self.session.is_some()
+            && !self.connected_sockets.is_empty()
+            && self.now.as_ref().is_some_and(|s| s.playing);
+        if should_tick {
+            if self.next_tick.is_none() {
+                self.next_tick = Some(Instant::now() + PROGRESS_TICK);
+            }
+        } else {
+            self.next_tick = None;
+        }
+    }
+
+    // --- Outbound protocol notifications ---------------------------------------------------
+
+    fn send_status_snapshot(&self, socket_id: Option<u32>) {
+        if let Some(window) = self.current_window() {
+            let queue_pkt = json!({
+                "command": "notifyQueueChanged",
+                "queueInfo": window.to_queue_info(),
+            });
+            let media_pkt = json!({
+                "command": "notifyMediaChanged",
+                "mediaInfo": window.current.to_media_info(),
+            });
+            match socket_id {
+                Some(sock) => {
+                    self.send_unicast(sock, &queue_pkt);
+                    self.send_unicast(sock, &media_pkt);
+                }
+                None => {
+                    self.send_multicast(&queue_pkt, None);
+                    self.send_multicast(&media_pkt, None);
+                }
+            }
+        }
+        if let Some(snap) = self.now.as_ref() {
+            let pkt = player_status_packet(snap);
+            match socket_id {
+                Some(sock) => self.send_unicast(sock, &pkt),
+                None => self.send_multicast(&pkt, None),
+            }
+        }
+        self.send_device_status(socket_id);
+    }
+
+    fn broadcast_player_status(&mut self, snap: &Snapshot) {
+        let state = match snap.playing {
+            true => "PLAYING",
+            false => "PAUSED",
+        };
+        self.last_player_state = state.to_owned();
+        self.send_multicast(&player_status_packet(snap), None);
+    }
+
+    fn send_device_status(&self, socket_id: Option<u32>) {
+        let level = match self.muted {
+            true => 0.0,
+            false => self.volume as f64,
+        };
+        let pkt = json!({
+            "command": "notifyDeviceStatusChanged",
+            "volume": {
+                "level": level,
+                "mute": self.muted,
+            },
+        });
+        match socket_id {
+            Some(sock) => self.send_unicast(sock, &pkt),
+            None => self.send_multicast(&pkt, None),
+        }
+    }
+
+    fn notify_queue_changed(&self, window: &QueueWindow, exclude: Option<u32>) {
+        self.send_multicast(
+            &json!({
+                "command": "notifyQueueChanged",
+                "queueInfo": window.to_queue_info(),
+            }),
+            exclude,
+        );
+    }
+
+    fn notify_queue_items_changed(&self, window: &QueueWindow, reason: &str, exclude: Option<u32>) {
+        self.send_multicast(
+            &json!({
+                "command": "notifyQueueItemsChanged",
+                "reason": reason,
+                "queueInfo": window.to_queue_info(),
+            }),
+            exclude,
+        );
+    }
+
+    fn notify_media_changed(&self, item: &QueueItem) {
+        self.send_multicast(
+            &json!({
+                "command": "notifyMediaChanged",
+                "mediaInfo": item.to_media_info(),
+            }),
+            None,
+        );
+    }
+
+    fn notify_queue_server_error(&self, _to_requester: bool, status: u16, description: &str) {
+        self.notify_queue_server_error_to(None, status, description);
+    }
+
+    fn notify_queue_server_error_to(&self, socket_id: Option<u32>, status: u16, description: &str) {
+        let pkt = if status == 0 {
+            json!({
+                "command": "notifyQueueServerError",
+                "errorCode": ERROR_QUEUE_NETWORK,
+            })
+        } else {
+            json!({
+                "command": "notifyQueueServerError",
+                "errorCode": ERROR_QUEUE_SERVER,
+                "details": {
+                    "subCode": status,
+                    "description": description,
+                },
+            })
+        };
+        match socket_id {
+            Some(sock) => self.send_unicast(sock, &pkt),
+            None => self.send_multicast(&pkt, None),
+        }
+    }
+
+    fn notify_ended_and_close(&mut self, socket_id: u32, session_id: &str, suspended: bool) {
+        self.send_unicast(
+            socket_id,
+            &json!({
+                "command": "notifySessionEnded",
+                "sessionId": session_id,
+                "suspended": suspended,
+            }),
+        );
+        self.blocking_sockets.remove(&socket_id);
+        if let Some(server) = self.server.as_ref() {
+            server.close(socket_id);
+        }
+    }
+
+    fn notify_session_error(&mut self, socket_id: u32, requested_command: &str, error_code: i32) {
+        self.send_unicast(
+            socket_id,
+            &json!({
+                "command": "notifySessionError",
+                "requestedCommand": requested_command,
+                "errorCode": error_code,
+            }),
+        );
+        self.blocking_sockets.remove(&socket_id);
+        if let Some(server) = self.server.as_ref() {
+            server.close(socket_id);
+        }
+    }
+
+    fn send_request_result(&self, socket_id: u32, request_id: Option<i64>, result_code: i32) {
+        let Some(request_id) = request_id else {
+            return;
+        };
+        self.send_unicast(
+            socket_id,
+            &json!({
+                "command": "notifyRequestResult",
+                "requestId": request_id,
+                "resultCode": result_code,
+            }),
+        );
+    }
+
+    fn send_unicast(&self, socket_id: u32, packet: &Value) {
+        let Some(server) = self.server.as_ref() else {
+            return;
+        };
+        let command = packet["command"].as_str().unwrap_or_default();
+        if self.is_blocked(socket_id, command) {
+            return;
+        }
+        server.send(socket_id, packet.to_string());
+    }
+
+    fn send_multicast(&self, packet: &Value, exclude: Option<u32>) {
+        let Some(server) = self.server.as_ref() else {
+            return;
+        };
+        let command = packet["command"].as_str().unwrap_or_default();
+        let text = packet.to_string();
+        for &sock in &self.connected_sockets {
+            if exclude == Some(sock) || self.is_blocked(sock, command) {
+                continue;
+            }
+            server.send(sock, text.clone());
+        }
+    }
+
+    fn current_window(&self) -> Option<&QueueWindow> {
+        self.active_window
+            .as_ref()
+            .or_else(|| self.pending_load.as_ref().map(|p| &p.window))
+    }
+
+    fn any_session_socket(&self) -> Option<u32> {
+        self.session.as_ref()?.sockets.first().copied()
+    }
+}
+
+fn player_status_packet(snap: &Snapshot) -> Value {
+    let state = match snap.playing {
+        true => "PLAYING",
+        false => "PAUSED",
+    };
+    json!({
+        "command": "notifyPlayerStatusChanged",
+        "playerState": state,
+        "progress": snap.live_position().as_millis() as u64,
+        "duration": snap.duration.as_millis() as u64,
+    })
+}
+
+async fn recv_server_event(rx: Option<&mut UnboundedReceiver<ServerEvent>>) -> Option<ServerEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn poll_cloud_load(fut: Option<&mut CloudLoadFuture>) -> CloudLoadOutcome {
+    match fut {
+        Some(fut) => fut.await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn wait_until(deadline: Option<Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    fn test_worker() -> (Worker, UnboundedReceiver<Event>) {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let (tx, rx) = unbounded_channel();
+        let worker = Worker::new(
+            "0123456789abcdef0123456789abcdef".to_owned(),
+            reqwest::Client::new(),
+            tx,
+        );
+        (worker, rx)
+    }
+
+    #[test]
+    fn session_blocks_commands_until_started_and_handles_end() {
+        let (mut worker, mut events) = test_worker();
+        worker.handle_server_event(ServerEvent::Open(1));
+        assert!(worker.is_blocked(1, "play"));
+        assert!(!worker.is_blocked(1, "startSession"));
+
+        // Blocked play command produces no Sonora event.
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({ "command": "play", "requestId": 1 }),
+        ));
+        assert!(events.try_recv().is_err());
+
+        // Starting a session unblocks socket 1.
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({
+                "command": "startSession",
+                "appId": "tidal",
+                "appName": "TIDAL",
+                "sessionCredential": "cred-a"
+            }),
+        ));
+        assert!(!worker.is_blocked(1, "play"));
+        assert!(worker.session.is_some());
+
+        // Now play reaches Sonora.
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({ "command": "play", "requestId": 2 }),
+        ));
+        assert_eq!(
+            events
+                .try_recv()
+                .ok()
+                .map(|e| matches!(e, Event::Command(Command::Play))),
+            Some(true)
+        );
+
+        // Ending with stopCasting=true clears the session and pauses Sonora.
+        let sid = worker.session.as_ref().unwrap().id.clone();
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({ "command": "endSession", "sessionId": sid, "stopCasting": true }),
+        ));
+        assert!(worker.session.is_none());
+        assert_eq!(
+            events
+                .try_recv()
+                .ok()
+                .map(|e| matches!(e, Event::Command(Command::Pause))),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn load_local_queue_starts_playback_and_loads_upcoming() {
+        let (mut worker, mut events) = test_worker();
+        worker.handle_server_event(ServerEvent::Open(1));
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({
+                "command": "startSession",
+                "appId": "tidal",
+                "appName": "TIDAL",
+                "sessionCredential": "cred-a"
+            }),
+        ));
+
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({
+                "command": "loadLocalQueue",
+                "requestId": 10,
+                "position": 5000,
+                "autoplay": true,
+                "currentMediaInfo": {
+                    "itemId": "item-1",
+                    "mediaId": "111",
+                    "metadata": { "title": "First", "duration": 180000 }
+                },
+                "queueInfo": {
+                    "queueId": "q1",
+                    "repeatMode": "OFF",
+                    "shuffled": false,
+                    "maxBeforeSize": 10,
+                    "maxAfterSize": 10
+                }
+            }),
+        ));
+
+        match events.try_recv().expect("start command") {
+            Event::Command(Command::Start(start)) => {
+                assert!(start.restart);
+                assert!(start.state.playing);
+                assert_eq!(start.state.position, Duration::from_millis(5000));
+                assert_eq!(start.state.track.as_ref().unwrap().id, "111");
+                assert_eq!(start.state.track.as_ref().unwrap().uid, "item-1");
+            }
+            _ => panic!("expected Command::Start"),
+        }
+
+        let req_id = worker.pending_load.as_ref().unwrap().window.id;
+        worker.handle_server_event(ServerEvent::Packet(
+            1,
+            json!({
+                "command": "respondQueueItems",
+                "requestId": 11,
+                "queueRequestId": req_id,
+                "hasBegin": true,
+                "hasEnd": true,
+                "mediaInfos": [
+                    { "itemId": "item-1", "mediaId": "111", "metadata": { "title": "First" } },
+                    { "itemId": "item-2", "mediaId": "222", "metadata": { "title": "Second" } }
+                ]
+            }),
+        ));
+
+        match events.try_recv().expect("set_queue command") {
+            Event::Command(Command::SetQueue { upcoming }) => {
+                assert_eq!(upcoming.len(), 1);
+                assert_eq!(upcoming[0].id, "222");
+                assert_eq!(upcoming[0].uid, "item-2");
+            }
+            _ => panic!("expected Command::SetQueue"),
+        }
+    }
+}

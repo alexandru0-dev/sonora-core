@@ -389,6 +389,8 @@ pub enum Request {
     Start,
     Leave,
     Kick(String),
+    /// Path to a PEM certificate and private key for receivers that present a device certificate.
+    Certificate(Option<std::path::PathBuf>),
 }
 
 /// A provider-independent channel to the device worker. Dropping the last handle ends it.
@@ -397,6 +399,8 @@ pub struct Connect {
     /// Whether the network has group sessions to start and join.
     jams: bool,
     queue_jump: bool,
+    /// Whether the receiver needs a user-supplied device certificate PEM to advertise itself.
+    certificate: bool,
     requests: UnboundedSender<Request>,
     events: Mutex<Option<UnboundedReceiver<Event>>>,
 }
@@ -411,6 +415,7 @@ impl Connect {
                 device,
                 jams: true,
                 queue_jump: false,
+                certificate: false,
                 requests,
                 events: Mutex::new(Some(events)),
             },
@@ -449,5 +454,15 @@ impl Connect {
 
     pub fn jams(&self) -> bool {
         self.jams
+    }
+
+    /// Marks a receiver that needs a device certificate PEM configured before it can listen.
+    pub fn with_certificate(mut self) -> Self {
+        self.certificate = true;
+        self
+    }
+
+    pub fn needs_certificate(&self) -> bool {
+        self.certificate
     }
 }

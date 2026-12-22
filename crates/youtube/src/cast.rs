@@ -209,7 +209,10 @@ impl Worker {
             Request::Leave => {
                 self.shared.out.send(Event::LeaveFailed).ok();
             }
-            Request::Rename(_) | Request::Kick(_) | Request::Jump { .. } => {}
+            Request::Rename(_)
+            | Request::Kick(_)
+            | Request::Jump { .. }
+            | Request::Certificate(_) => {}
         }
         Ok(())
     }

@@ -9,6 +9,7 @@
 mod ai;
 mod auth;
 mod client;
+mod connect;
 mod links;
 mod manifest;
 mod playback;
@@ -190,6 +191,7 @@ async fn open(http: &reqwest::Client, credentials: Credentials) -> Result<TidalC
 
 async fn session(client: TidalClient) -> Result<ProviderSession> {
     let profile = client.profile().await?;
+    client.open_connect();
     let api = Arc::new(client.clone());
     Ok(ProviderSession {
         profile,
