@@ -88,7 +88,11 @@ anything → agent
   some providers do is a trait of its own in `music::features`, registered in `Features` at sign-in
   with an explicit type, `.with::<dyn SmartPlaylists>(…)`, since an inferred concrete type lands
   under another key and `get` answers `None`. A provider that cannot do something leaves the
-  feature out rather than stubbing it with `bail!`.
+  feature out rather than stubbing it with `bail!`. A feature's trait has no `MusicApi` supertrait,
+  so a provider can implement it on a struct of its own.
+- **A provider reads its service's own formats.** Spotify URIs, YouTube browse ids and Apple's `l.`
+  library ids stay inside their crate, and two facts go into two fields rather than into one string
+  to split later.
 - **Add only useful tests.** A test earns its place when it pins down a rule, a parser, a tricky edge
   case or a bug that could come back. Tests are `#[cfg(test)] mod tests` at the bottom of the file
   they cover.

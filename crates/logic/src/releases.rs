@@ -34,7 +34,7 @@ impl ReleaseKind {
     ];
 
     /// The kind of an artist's own release.
-    fn of(release_type: ReleaseType) -> Self {
+    pub fn of(release_type: ReleaseType) -> Self {
         match release_type {
             ReleaseType::Single | ReleaseType::Ep => Self::Single,
             ReleaseType::Compilation => Self::Compilation,
@@ -101,9 +101,9 @@ pub fn groups(releases: &[NewRelease], kinds: &HashSet<ReleaseKind>) -> Vec<Rele
     grouped(releases, kinds, today())
 }
 
-/// `groups` as seen from `today`. The feed is already sorted newest first, so a period's
+/// What [`groups`] gives, seen from `today`. The feed is already sorted newest first, so a period's
 /// releases sit next to each other.
-fn grouped(
+pub fn grouped(
     releases: &[NewRelease],
     kinds: &HashSet<ReleaseKind>,
     today: Date,
