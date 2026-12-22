@@ -48,6 +48,8 @@ pub(super) struct QueueItem {
     pub album_title: String,
     pub duration_ms: u64,
     pub images: BTreeMap<String, QueueImage>,
+    /// Raw JSON string from `mediaInfo.customData`, when supplied by a casting app.
+    pub custom_data: Option<String>,
     /// One-shot "active" (manually queued) item that is removed once played.
     pub active: bool,
 }
@@ -80,6 +82,10 @@ impl QueueItem {
             album_title: str_field(meta, "albumTitle"),
             duration_ms: meta["duration"].as_u64().unwrap_or(0),
             images,
+            custom_data: value["customData"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
             active: false,
         }
     }
@@ -119,12 +125,15 @@ impl QueueItem {
             album_title: str_field(info, "album_title"),
             duration_ms: info["duration_ms"].as_u64().unwrap_or(0),
             images,
+            custom_data: None,
             active,
         }
     }
 
     /// Serializes this item into the `mediaInfo` format expected by `notifyMediaChanged`.
-    pub(super) fn to_media_info(&self) -> Value {
+    /// When `audio_quality` is known (e.g. `"HI_RES_LOSSLESS"`, `"LOSSLESS"`, `"HIGH"`, `"LOW"`),
+    /// it is encoded in `customData` so casting TIDAL apps display the active quality badge.
+    pub(super) fn to_media_info(&self, audio_quality: Option<&str>) -> Value {
         let mut info = serde_json::Map::new();
         if !self.item_id.is_empty() {
             info.insert("itemId".to_owned(), json!(self.item_id));
@@ -136,6 +145,16 @@ impl QueueItem {
             info.insert("srcUrl".to_owned(), json!(self.src_url));
         }
         info.insert("mediaType".to_owned(), json!(self.media_type));
+        if let Some(quality) = audio_quality {
+            let custom = json!({
+                "audioMode": "STEREO",
+                "audioQuality": quality,
+            })
+            .to_string();
+            info.insert("customData".to_owned(), json!(custom));
+        } else if let Some(custom) = self.custom_data.as_deref() {
+            info.insert("customData".to_owned(), json!(custom));
+        }
 
         let mut meta = serde_json::Map::new();
         meta.insert("title".to_owned(), json!(self.title));
@@ -727,10 +746,14 @@ mod tests {
         assert_eq!(parsed.item_id, "uuid-1");
         assert_eq!(parsed.media_id, "123456");
         assert!(parsed.active);
-        let wire = parsed.to_media_info();
+        let wire = parsed.to_media_info(Some("HI_RES_LOSSLESS"));
         assert_eq!(wire["itemId"], "uuid-1");
         assert_eq!(wire["mediaId"], "123456");
         assert_eq!(wire["metadata"]["title"], "Song");
         assert_eq!(wire["metadata"]["duration"], 215000);
+        let custom: Value =
+            serde_json::from_str(wire["customData"].as_str().unwrap()).expect("valid json");
+        assert_eq!(custom["audioMode"], "STEREO");
+        assert_eq!(custom["audioQuality"], "HI_RES_LOSSLESS");
     }
 }

@@ -617,9 +617,18 @@ impl Fetch for Tidal {
     async fn load(&self, track: &TrackId, ask: Ask) -> Result<Loaded> {
         let id = track.require_provider()?;
         if let Some(loaded) = self.recall(id, ask.quality).await {
+            self.client.report_connect_quality(
+                id,
+                connect_audio_quality(loaded.encoding, ask.quality).to_owned(),
+            );
             return Ok(loaded);
         }
         let playback = self.client.playback(id, ask.quality).await?;
+        let wire_quality = playback
+            .audio_quality
+            .clone()
+            .unwrap_or_else(|| connect_audio_quality(playback.encoding, ask.quality).to_owned());
+        self.client.report_connect_quality(id, wire_quality);
         log::info!(
             "tidal: {id} streams as {} {}",
             playback.quality,
@@ -766,4 +775,21 @@ async fn whole(http: &reqwest::Client, url: &str) -> Result<Bytes, Failure> {
         part.extend_from_slice(&chunk);
     }
     Ok(Bytes::from(part))
+}
+
+/// Maps a known stream encoding (or the requested quality as a fallback) to the `audioQuality`
+/// wire string expected by TIDAL Connect's `mediaInfo.customData`.
+fn connect_audio_quality(encoding: Option<Encoding>, fallback: Quality) -> &'static str {
+    match encoding {
+        Some(Encoding::Flac { depth, rate }) if depth > 16 || rate > 48_000 => "HI_RES_LOSSLESS",
+        Some(Encoding::Flac { .. }) => "LOSSLESS",
+        Some(Encoding::Aac { kbps }) if kbps >= 256 => "HIGH",
+        Some(Encoding::Aac { .. }) => "LOW",
+        _ => match fallback {
+            Quality::HiRes => "HI_RES_LOSSLESS",
+            Quality::Lossless => "LOSSLESS",
+            Quality::High | Quality::Normal => "HIGH",
+            Quality::Low => "LOW",
+        },
+    }
 }

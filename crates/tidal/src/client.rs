@@ -179,7 +179,7 @@ struct Inner {
     /// send the listener back to sign in.
     revoked: AtomicBool,
     /// The TIDAL Connect receiver worker, opened lazily on first `MusicApi::connect` call.
-    connect: OnceLock<Arc<music::connect::Connect>>,
+    connect: OnceLock<crate::connect::Handle>,
 }
 
 /// What a call sends in its body.
@@ -208,8 +208,10 @@ struct Stale;
 /// What a playback lookup answers: where the bytes are, and what Tidal says about the track.
 pub struct Playback {
     pub manifest: Manifest,
-    /// The quality Tidal granted, which may be below the one asked for.
+    /// The quality Tidal granted, formatted for logs.
     pub quality: String,
+    /// Raw Tidal `audioQuality` wire value (e.g. `"HI_RES_LOSSLESS"`, `"LOSSLESS"`), when present.
+    pub audio_quality: Option<String>,
     pub duration: Option<Duration>,
     pub loudness: Option<Loudness>,
     /// How the granted stream is encoded, when Tidal said enough to tell.
@@ -251,6 +253,13 @@ impl TidalClient {
         self.inner
             .connect
             .get_or_init(|| crate::connect::open(self.inner.http.clone()));
+    }
+
+    /// Reports the active Tidal `audioQuality` for `track_id` to the Connect receiver, if open.
+    pub(crate) fn report_connect_quality(&self, track_id: &str, quality: String) {
+        if let Some(connect) = self.inner.connect.get() {
+            connect.report_quality(track_id, quality);
+        }
     }
 
     /// Checks the session with Tidal, renewing the token first when it is about to run out,
@@ -1183,7 +1192,8 @@ impl TidalClient {
                 })?
             }
         };
-        let granted = wire::text(&answer, "audioQuality").unwrap_or("an unknown quality");
+        let audio_quality = wire::text(&answer, "audioQuality").map(str::to_owned);
+        let granted = audio_quality.as_deref().unwrap_or("an unknown quality");
         let quality = match (
             wire::number(&answer, "bitDepth"),
             wire::number(&answer, "sampleRate"),
@@ -1208,6 +1218,7 @@ impl TidalClient {
         Ok(Playback {
             manifest,
             quality,
+            audio_quality,
             duration,
             loudness,
             encoding,
@@ -1218,7 +1229,10 @@ impl TidalClient {
 #[async_trait]
 impl MusicApi for TidalClient {
     fn connect(&self) -> Option<Arc<music::connect::Connect>> {
-        self.inner.connect.get().cloned()
+        self.inner
+            .connect
+            .get()
+            .map(crate::connect::Handle::connect)
     }
 
     /// False once Tidal has refused the session, so the app sends the listener back to sign in

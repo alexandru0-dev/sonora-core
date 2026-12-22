@@ -10,7 +10,7 @@ mod mdns;
 mod queue;
 mod server;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -55,12 +55,35 @@ const NON_BLOCKING_COMMANDS: [&str; 4] = [
     "notifySessionError",
 ];
 
+/// Handle to the running TIDAL Connect worker, pairing its public [`Connect`] channel with an
+/// internal quality feed from Tidal playback.
+pub(crate) struct Handle {
+    connect: Arc<Connect>,
+    quality: UnboundedSender<(String, String)>,
+}
+
+impl Handle {
+    pub(crate) fn connect(&self) -> Arc<Connect> {
+        self.connect.clone()
+    }
+
+    /// Tells the receiver which Tidal `audioQuality` (e.g. `"HI_RES_LOSSLESS"`, `"LOSSLESS"`)
+    /// is playing for `track_id`, so casting apps show the quality badge.
+    pub(crate) fn report_quality(&self, track_id: &str, quality: String) {
+        let _ = self.quality.send((track_id.to_owned(), quality));
+    }
+}
+
 /// Starts the TIDAL Connect worker, idle until enabled and given a device certificate PEM.
-pub(crate) fn open(http: reqwest::Client) -> Arc<Connect> {
+pub(crate) fn open(http: reqwest::Client) -> Handle {
     let id = device_id();
     let (connect, requests, out) = Connect::new(id.clone());
-    tokio::spawn(Worker::new(id, http, out).run(requests));
-    Arc::new(connect.without_jams().with_certificate())
+    let (quality_tx, quality_rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(Worker::new(id, http, out).run(requests, quality_rx));
+    Handle {
+        connect: Arc::new(connect.without_jams().with_certificate()),
+        quality: quality_tx,
+    }
 }
 
 /// Active casting session shared by one or more connected TIDAL app sockets.
@@ -138,6 +161,8 @@ struct Worker {
     last_media_key: Option<(String, String)>,
     /// Last `notifyPlayerStatusChanged` state string.
     last_player_state: String,
+    /// Tidal `audioQuality` strings reported by playback, keyed by track `media_id`.
+    qualities: HashMap<String, String>,
     /// Last progress tick instant.
     next_tick: Option<Instant>,
 }
@@ -167,16 +192,26 @@ impl Worker {
             muted: false,
             last_media_key: None,
             last_player_state: "IDLE".to_owned(),
+            qualities: HashMap::new(),
             next_tick: None,
         }
     }
 
-    async fn run(mut self, mut requests: UnboundedReceiver<Request>) {
+    async fn run(
+        mut self,
+        mut requests: UnboundedReceiver<Request>,
+        mut quality_rx: UnboundedReceiver<(String, String)>,
+    ) {
         loop {
             tokio::select! {
                 req = requests.recv() => {
                     let Some(req) = req else { break };
                     self.handle_request(req).await;
+                }
+                report = quality_rx.recv() => {
+                    if let Some((track_id, quality)) = report {
+                        self.on_quality_reported(track_id, quality);
+                    }
                 }
                 ev = recv_server_event(self.server_events.as_mut()) => {
                     match ev {
@@ -1105,7 +1140,7 @@ impl Worker {
             });
             let media_pkt = json!({
                 "command": "notifyMediaChanged",
-                "mediaInfo": window.current.to_media_info(),
+                "mediaInfo": self.media_info(&window.current),
             });
             match socket_id {
                 Some(sock) => {
@@ -1180,10 +1215,32 @@ impl Worker {
         self.send_multicast(
             &json!({
                 "command": "notifyMediaChanged",
-                "mediaInfo": item.to_media_info(),
+                "mediaInfo": self.media_info(item),
             }),
             None,
         );
+    }
+
+    fn media_info(&self, item: &QueueItem) -> Value {
+        let quality = self.qualities.get(&item.media_id).map(String::as_str);
+        item.to_media_info(quality)
+    }
+
+    fn on_quality_reported(&mut self, track_id: String, quality: String) {
+        if self.qualities.get(&track_id).map(String::as_str) == Some(quality.as_str()) {
+            return;
+        }
+        if self.qualities.len() >= 256 {
+            self.qualities.clear();
+        }
+        self.qualities.insert(track_id.clone(), quality);
+        if let Some(current) = self
+            .current_window()
+            .filter(|window| window.current.media_id == track_id)
+            .map(|window| window.current.clone())
+        {
+            self.notify_media_changed(&current);
+        }
     }
 
     fn notify_queue_server_error(&self, _to_requester: bool, status: u16, description: &str) {
