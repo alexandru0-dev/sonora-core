@@ -13,11 +13,6 @@ const DRIFT: Duration = Duration::from_secs(1);
 /// Lines a lyricsfile and its LRC must share before their timing is compared at all.
 const SHARED: usize = 3;
 const ENDPOINT: &str = "https://lrclib.net/api/search";
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
-);
 
 pub struct LrcLib {
     http: reqwest::Client,
@@ -101,7 +96,7 @@ impl LyricsProvider for LrcLib {
                 ("track_name", query.title.as_str()),
                 ("artist_name", query.artist.as_str()),
             ])
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .send()
             .await
             .context("cannot reach lrclib")?;

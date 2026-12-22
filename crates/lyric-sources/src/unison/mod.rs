@@ -21,11 +21,6 @@ const LINKED: [(&str, &str); 3] = [
     ("apple", "apple_music"),
     ("tidal", "tidal"),
 ];
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora; team@sonorahq.org)"
-);
 
 /// Unison, the crowdsourced lyrics database of Better Lyrics, which serves the top-voted sheet
 /// for a song. Its license asks every app to credit Unison and the sheet's submitter with links.
@@ -46,7 +41,7 @@ impl Unison {
             .http
             .get(LOOKUP)
             .query(params)
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::reachable())
             .timeout(TIMEOUT)
             .send()
             .await

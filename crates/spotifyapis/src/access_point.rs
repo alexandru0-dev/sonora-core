@@ -314,7 +314,7 @@ async fn login(host: &str, port: u16, token: &str, device: &str) -> Result<(Sock
             device_id: Some(device.to_owned()),
             system_information_string: Some("Sonora".to_owned()),
         },
-        version_string: Some(concat!("Sonora ", env!("CARGO_PKG_VERSION")).to_owned()),
+        version_string: Some(format!("Sonora {}", agent::version())),
     };
     socket.send((LOGIN, packet.encode_to_vec())).await?;
     let (command, body) = socket

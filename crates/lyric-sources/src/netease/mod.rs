@@ -11,11 +11,6 @@ const SOURCE: &str = "NetEase";
 const SEARCH: &str = "https://music.163.com/api/search/get";
 const LYRIC: &str = "https://music.163.com/api/song/lyric/v1";
 const CANDIDATES: usize = 3;
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
-);
 
 pub struct NetEase {
     http: reqwest::Client,
@@ -41,7 +36,7 @@ impl NetEase {
                 ("ytv", "0"),
                 ("yrv", "0"),
             ])
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .header("Referer", "https://music.163.com")
             .send()
             .await
@@ -128,7 +123,7 @@ impl LyricsProvider for NetEase {
             .http
             .get(SEARCH)
             .query(&[("s", wanted.as_str()), ("type", "1"), ("limit", "5")])
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .header("Referer", "https://music.163.com")
             .send()
             .await

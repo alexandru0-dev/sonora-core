@@ -50,7 +50,7 @@ static HTTP: LazyLock<reqwest::Client> = LazyLock::new(|| {
     reqwest::Client::builder()
         .connect_timeout(CONNECT)
         .read_timeout(SILENT)
-        .user_agent(concat!("Sonora/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Sonora/{}", agent::version()))
         .build()
         .unwrap_or_default()
 });

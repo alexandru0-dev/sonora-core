@@ -22,11 +22,6 @@ const SHEETS: usize = 2;
 const CIPHER: [u8; 16] = [
     0x40, 0x47, 0x61, 0x77, 0x5e, 0x32, 0x74, 0x47, 0x51, 0x36, 0x31, 0x2d, 0xce, 0xd2, 0x6e, 0x69,
 ];
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
-);
 
 pub struct Kugou {
     http: reqwest::Client,
@@ -45,7 +40,7 @@ impl Kugou {
             .get(format!(
                 "{SEARCH}?format=json&keyword={keyword}&page=1&pagesize={PAGE}&showtype=1"
             ))
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .send()
             .await
             .context("cannot reach kugou")?;
@@ -71,7 +66,7 @@ impl Kugou {
                 ("hash", song.hash.as_str()),
                 ("duration", &(song.duration * 1000).to_string()),
             ])
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .send()
             .await
             .context("cannot reach the kugou lyric index")?;
@@ -98,7 +93,7 @@ impl Kugou {
                 ("fmt", "krc"),
                 ("charset", "utf8"),
             ])
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .send()
             .await
             .context("cannot reach the kugou lyric download")?;

@@ -1,5 +1,8 @@
 //! Asking every lyrics source at once and putting what comes back in order.
 
+pub mod found;
+pub mod sources;
+
 use std::collections::HashSet;
 use std::sync::Arc;
 

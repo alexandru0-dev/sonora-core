@@ -17,12 +17,6 @@ const RELEASES: &str = "https://musicbrainz.org/ws/2/release";
 const RESULTS: &str = "10";
 /// How many releases of one recording are weighed for the one a play links to.
 const RELEASE_RESULTS: &str = "50";
-/// MusicBrainz refuses a client that does not say who it is.
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
-);
 /// MusicBrainz allows one request a second from a client, and answers 503 to one that sends more.
 const SPACING: Duration = Duration::from_secs(1);
 /// How long to wait before asking again after MusicBrainz said it was busy, which is what its
@@ -304,7 +298,7 @@ async fn ask<T: DeserializeOwned>(url: &str, query: &[(&str, &str)]) -> Result<T
         turn().await;
         let answer = super::http()
             .get(url)
-            .header(reqwest::header::USER_AGENT, AGENT)
+            .header(reqwest::header::USER_AGENT, agent::named())
             .query(query)
             .timeout(REQUEST_WAIT)
             .send()

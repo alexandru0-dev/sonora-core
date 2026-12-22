@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+agent.workspace = true
 anyhow.workspace = true
 fastrand.workspace = true
 log.workspace = true

@@ -104,7 +104,7 @@ impl Session {
         let mut headers = linux_headers();
         headers.insert(
             header::USER_AGENT,
-            HeaderValue::from_static(concat!("spotifyapis/", env!("CARGO_PKG_VERSION"))),
+            HeaderValue::try_from(format!("spotifyapis/{}", agent::version()))?,
         );
         match http::get(self, &path, headers).await {
             Ok(answer) => Ok(Some(answer)),

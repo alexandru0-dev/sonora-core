@@ -3,7 +3,7 @@
 //! A request is an op byte, a little-endian `u32` payload length and the payload. An answer is
 //! a status byte, a length and a payload, and a failure carries its message as UTF-8. The host
 //! sends one answer before any request, saying whether the module opened. Its payload is the
-//! host's [`VERSION`], so an app that finds a different build on disk refuses to talk to it.
+//! host's [`version`], so an app that finds a different build on disk refuses to talk to it.
 //!
 //! A decrypt payload is the key id length as a `u32` and the key id, then the sample count as a
 //! `u32` and each sample in turn: its 16 byte IV, its subsample count as a `u32` and that many
@@ -15,9 +15,14 @@ use std::io::{self, Read, Write};
 
 use crate::cdm::Part;
 
+/// How the two sides talk, counted up when what they say to each other changes.
+const REVISION: u32 = 2;
+
 /// What a host says it is in its first answer. Both sides are the same executable, so this only
 /// differs when the file was replaced under a running app.
-pub const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "/2");
+pub fn version() -> String {
+    format!("{}/{REVISION}", agent::version())
+}
 
 /// The largest payload either side accepts. A license or a sample is far smaller, so a length
 /// past this means the two sides are out of step.

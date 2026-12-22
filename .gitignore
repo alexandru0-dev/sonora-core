@@ -1,0 +1,6 @@
+/target
+/.rbuild
+/.direnv
+__pycache__/
+/.idea
+/.claude

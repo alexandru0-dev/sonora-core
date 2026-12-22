@@ -308,11 +308,11 @@ mod host {
             let version = hello
                 .context("cannot hear from the cdm host")?
                 .map_err(|message| anyhow!(message))?;
-            if version != wire::VERSION.as_bytes() {
+            if version != wire::version().as_bytes() {
                 bail!(
                     "the cdm host is version {}, not {}, so sonora was replaced while running",
                     String::from_utf8_lossy(&version),
-                    wire::VERSION
+                    wire::version()
                 );
             }
             drop(pipe);

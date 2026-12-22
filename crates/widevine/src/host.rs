@@ -26,7 +26,7 @@ pub fn serve(module: &Path) -> Result<()> {
 
     let shim = match Shim::open(module) {
         Ok(shim) => {
-            reply(&mut output, wire::OK, wire::VERSION.as_bytes())
+            reply(&mut output, wire::OK, wire::version().as_bytes())
                 .context("cannot answer the app")?;
             shim
         }

@@ -1,11 +1,30 @@
 //! What Sonora decides about listening, with no UI toolkit underneath.
 //!
-//! The desktop app wraps these types in GPUI entities, and the Android app calls them through
-//! its native library, so both follow the same rules. Nothing here draws, spawns or notifies.
+//! The desktop app wraps these types in GPUI entities, and the phone apps call them through their
+//! native libraries, so all of them follow the same rules. Nothing here draws, spawns or notifies.
 
+pub mod ai;
+pub mod connect;
+pub mod downloads;
+pub mod home;
+pub mod library;
 pub mod live;
 pub mod lyrics;
 pub mod matching;
+pub mod origin;
+pub mod outline;
+pub mod overload;
+pub mod pages;
+pub mod playback;
+pub mod potoken;
 pub mod queue;
+pub mod releases;
+pub mod reports;
+pub mod search;
+pub mod sections;
+pub mod session;
+pub mod signal;
 pub mod smart;
 pub mod station;
+pub mod tables;
+pub mod text;

@@ -42,7 +42,6 @@ use music::connect::{
 };
 
 const DEVICE_NAME: &str = "Sonora";
-const SEMVER: &str = env!("CARGO_PKG_VERSION");
 const SPIRC_VERSION: &str = "3.2.6";
 const CONNECT_STATE_MEMBER: i32 = 2;
 const VERY_HIGH_AUDIO_QUALITY: i32 = 4;
@@ -1462,7 +1461,7 @@ fn device_info(session: &Session, name: &str, observer: bool) -> DeviceInfo {
         info.can_play = true;
         info.volume = u16::MAX as u32 / 2;
         info.device_type = DeviceType::Computer as i32;
-        info.device_software_version = SEMVER.to_owned();
+        info.device_software_version = agent::version().to_owned();
         info.spirc_version = SPIRC_VERSION.to_owned();
         capabilities = Capabilities {
             volume_steps: VOLUME_STEPS,
@@ -1538,7 +1537,7 @@ async fn play_from(
             },
             repeat_context: start.repeat.map(|repeat| repeat == Repeat::All),
             repeat_track: start.repeat.map(|repeat| repeat == Repeat::One),
-            origin: ("sonora", SEMVER),
+            origin: ("sonora", agent::version()),
             tracks: &tracks,
         })
         .await
@@ -1579,7 +1578,7 @@ async fn play_history(
             shuffle: options.map(|options| options.shuffling_context),
             repeat_context: options.map(|options| options.repeating_context),
             repeat_track: options.map(|options| options.repeating_track),
-            origin: ("sonora", SEMVER),
+            origin: ("sonora", agent::version()),
             tracks: &[],
         })
         .await

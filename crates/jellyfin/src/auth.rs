@@ -52,7 +52,7 @@ pub fn header(device: &str, device_id: &str, token: Option<&str>) -> String {
         "MediaBrowser Client=\"{CLIENT}\", Device=\"{}\", DeviceId=\"{}\", Version=\"{}\"",
         escape::component(device),
         escape::component(device_id),
-        escape::component(env!("CARGO_PKG_VERSION")),
+        escape::component(agent::version()),
     );
     if let Some(token) = token {
         header.push_str(&format!(", Token=\"{}\"", escape::component(token)));
@@ -111,7 +111,7 @@ mod tests {
             format!(
                 "MediaBrowser Client=\"Sonora\", Device=\"desk%20top\", DeviceId=\"sonora-1\", \
                  Version=\"{}\", Token=\"abc123\"",
-                env!("CARGO_PKG_VERSION")
+                agent::version()
             )
         );
     }

@@ -36,12 +36,6 @@ const UPLOAD_LIMITS: CoverLimits = CoverLimits {
     side: 512,
     bytes: 1024 * 1024,
 };
-/// MusicBrainz refuses a client that does not say who it is.
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
-);
 
 /// Finds cover art by name in public catalogues that need no account and serve every image from
 /// a public https url: Deezer first, then iTunes, then MusicBrainz with the Cover Art Archive. A
@@ -289,7 +283,7 @@ impl ArtworkSearch {
         let found: ReleaseGroups = self
             .http
             .get(MUSICBRAINZ)
-            .header(reqwest::header::USER_AGENT, AGENT)
+            .header(reqwest::header::USER_AGENT, agent::named())
             .query(&[
                 ("query", terms.as_str()),
                 ("fmt", "json"),
@@ -328,7 +322,7 @@ impl ArtworkSearch {
         let response = self
             .http
             .head(&cover)
-            .header(reqwest::header::USER_AGENT, AGENT)
+            .header(reqwest::header::USER_AGENT, agent::named())
             .send()
             .await
             .context("cannot reach the cover art archive")?;
@@ -373,7 +367,7 @@ impl ArtworkSearch {
             .http
             .post(server)
             .timeout(UPLOAD_TIMEOUT)
-            .header(reqwest::header::USER_AGENT, AGENT)
+            .header(reqwest::header::USER_AGENT, agent::named())
             .header(
                 reqwest::header::CONTENT_TYPE,
                 format!("multipart/form-data; boundary={boundary}"),

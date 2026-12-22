@@ -25,7 +25,7 @@ pub fn identity(client_id: &str) -> HeaderMap {
     for (name, value) in [
         ("x-plex-client-identifier", client_id),
         ("x-plex-product", PRODUCT),
-        ("x-plex-version", env!("CARGO_PKG_VERSION")),
+        ("x-plex-version", agent::version()),
         ("x-plex-platform", std::env::consts::OS),
         ("x-plex-device", PRODUCT),
         ("x-plex-device-name", device.as_str()),

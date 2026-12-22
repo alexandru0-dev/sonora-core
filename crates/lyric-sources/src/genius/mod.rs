@@ -20,11 +20,6 @@ const CANDIDATES: usize = 3;
 const PAGE_SIZE: &str = "8";
 /// Genius can be slow under load, and the shared client sets no timeout.
 const TIMEOUT: Duration = Duration::from_secs(15);
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora)"
-);
 
 pub struct Genius {
     http: reqwest::Client,
@@ -49,7 +44,7 @@ impl Genius {
         let response = self
             .http
             .get(&url)
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .header("Accept", "text/javascript")
             .timeout(TIMEOUT)
             .send()
@@ -141,7 +136,7 @@ impl LyricsProvider for Genius {
             .http
             .get(SEARCH)
             .query(&[("q", wanted.as_str()), ("per_page", PAGE_SIZE)])
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::named())
             .header("Accept", "application/json")
             .timeout(TIMEOUT)
             .send()

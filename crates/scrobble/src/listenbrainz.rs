@@ -18,8 +18,6 @@ const BATCH: usize = 50;
 /// go with only the answers already known.
 const LOOKUP_BUDGET: Duration = Duration::from_secs(10);
 const CLIENT: &str = "Sonora";
-/// The version both the player and the submitting client report, since Sonora is both.
-const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 pub struct ListenBrainz;
 
@@ -179,9 +177,9 @@ fn listen<'a>(play: &'a Play, timed: bool, identity: Option<&'a Identity>) -> Li
                 duration_ms: (!play.duration.is_zero())
                     .then(|| play.duration.as_millis().min(u64::MAX as u128) as u64),
                 media_player: CLIENT,
-                media_player_version: VERSION,
+                media_player_version: agent::version(),
                 submission_client: CLIENT,
-                submission_client_version: VERSION,
+                submission_client_version: agent::version(),
                 isrc: identity
                     .and_then(|found| found.isrc.as_deref())
                     .or_else(|| play.isrc.as_deref().filter(|isrc| !isrc.is_empty())),

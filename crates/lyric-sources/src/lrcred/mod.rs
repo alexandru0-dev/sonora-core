@@ -10,11 +10,6 @@ use music::{LyricsHit, LyricsProvider, LyricsQuery};
 const SOURCE: &str = lyrics::LRC_RED;
 const SEARCH: &str = "https://lrc.red/api/v1";
 const TRUST: u32 = 180;
-const AGENT: &str = concat!(
-    "sonora/",
-    env!("CARGO_PKG_VERSION"),
-    " (https://github.com/sonorahq/sonora; team@sonorahq.org)"
-);
 
 /// The lrc.red catalogue of Apple Music lyrics. Its terms ask every client to name itself with a
 /// link and a contact email in the User-Agent.
@@ -49,7 +44,7 @@ impl LrcRed {
             .http
             .get(SEARCH)
             .query(&params)
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::reachable())
             .send()
             .await
             .context("cannot reach the apple lyrics catalogue")?;
@@ -81,7 +76,7 @@ impl LrcRed {
         let response = self
             .http
             .get(url)
-            .header("User-Agent", AGENT)
+            .header("User-Agent", agent::reachable())
             .send()
             .await
             .context("cannot reach the apple lyrics sheet")?;
