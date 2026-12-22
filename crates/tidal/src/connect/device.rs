@@ -9,7 +9,15 @@ const FALLBACK_ID: &str = "sonora-tidal-connect";
 
 /// Computes a stable 32-character lowercase hex device id matching tidal-connect-ng's
 /// `DeviceInfo::deviceId("", "")`: `md5(md5("tisoc" + machine_id + "cosit"))`.
+/// Set `TIDAL_CONNECT_DEVICE_ID` to override the seed when running multiple instances on one host.
 pub(super) fn device_id() -> String {
+    if let Ok(override_id) = std::env::var("TIDAL_CONNECT_DEVICE_ID") {
+        let trimmed = override_id.trim();
+        if !trimmed.is_empty() {
+            let base = md5_hex(&format!("tisoc{trimmed}cosit"));
+            return md5_hex(&base);
+        }
+    }
     let raw = machine_id().unwrap_or_else(|| {
         let host = gethostname::gethostname().to_string_lossy().into_owned();
         if host.is_empty() {
