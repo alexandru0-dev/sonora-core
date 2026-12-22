@@ -1470,6 +1470,17 @@ impl Worker {
                         {
                             self.begin_window_load(sock, None, next_win, None);
                         }
+                    } else if self
+                        .current_window()
+                        .is_none_or(|window| window.current.media_id != track.id)
+                    {
+                        let item = QueueItem {
+                            item_id: track.uid.clone(),
+                            media_id: track.id.clone(),
+                            duration_ms: snap.duration.as_millis() as u64,
+                            ..QueueItem::default()
+                        };
+                        self.notify_media_changed(&item);
                     }
                 }
             }
