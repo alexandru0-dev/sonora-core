@@ -88,18 +88,31 @@ pub(crate) fn open(http: reqwest::Client) -> Handle {
     }
 }
 
+/// Identity of the remote TIDAL app currently casting to Sonora, shown in the Devices menu
+/// so the listener can release playback back to it from Sonora.
+#[derive(Clone, Debug)]
+struct RemoteController {
+    id: String,
+    name: String,
+    kind: DeviceKind,
+}
+
 /// Active casting session shared by one or more connected TIDAL app sockets.
 struct Session {
     id: String,
     credential: String,
+    controller: RemoteController,
     sockets: Vec<u32>,
 }
 
 impl Session {
-    fn new(credential: String) -> Self {
+    fn new(credential: String, packet: &Value) -> Self {
+        let id = fastrand::u32(1..=u32::MAX).to_string();
+        let controller = parse_controller(&id, packet);
         Self {
-            id: fastrand::u32(1..=u32::MAX).to_string(),
+            id,
             credential,
+            controller,
             sockets: Vec::new(),
         }
     }
@@ -112,6 +125,37 @@ impl Session {
 
     fn unbind(&mut self, socket_id: u32) {
         self.sockets.retain(|&id| id != socket_id);
+    }
+}
+
+fn parse_controller(session_id: &str, packet: &Value) -> RemoteController {
+    let info = &packet["deviceInfo"];
+    let name = info["name"]
+        .as_str()
+        .or_else(|| info["deviceName"].as_str())
+        .or_else(|| packet["deviceName"].as_str())
+        .or_else(|| packet["appName"].as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("TIDAL app")
+        .to_owned();
+    let lower = name.to_ascii_lowercase();
+    let kind = if lower.contains("ipad") || lower.contains("tablet") {
+        DeviceKind::Tablet
+    } else if lower.contains("mac")
+        || lower.contains("windows")
+        || lower.contains("linux")
+        || lower.contains("desktop")
+        || lower.contains("sonora")
+    {
+        DeviceKind::Computer
+    } else {
+        DeviceKind::Phone
+    };
+    RemoteController {
+        id: format!("tidal-controller:{session_id}"),
+        name,
+        kind,
     }
 }
 
@@ -453,6 +497,16 @@ impl Worker {
                 }
             })
             .collect();
+        if let Some(session) = self.session.as_ref()
+            && !session.sockets.is_empty()
+        {
+            devices.push(Device {
+                id: session.controller.id.clone(),
+                name: session.controller.name.clone(),
+                kind: session.controller.kind,
+                volume: self.volume,
+            });
+        }
         devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
         self.out
             .send(Event::Roster(Roster {
@@ -463,6 +517,22 @@ impl Worker {
     }
 
     async fn transfer(&mut self, device: &str) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.controller.id == device)
+        {
+            if let Some(session) = self.session.take() {
+                self.clear_queue();
+                for sock in session.sockets {
+                    self.notify_ended_and_close(sock, &session.id, false);
+                }
+            }
+            self.out.send(Event::Command(Command::Pause)).ok();
+            self.refresh_tick();
+            self.emit_roster();
+            return;
+        }
         if device == self.device_id {
             let taken = self.elsewhere.take();
             if let Some(ctrl) = self.controller.take() {
@@ -658,6 +728,7 @@ impl Worker {
                     session.unbind(socket_id);
                 }
                 self.refresh_tick();
+                self.emit_roster();
             }
             ServerEvent::Packet(socket_id, packet) => {
                 let command = packet["command"].as_str().unwrap_or_default();
@@ -733,7 +804,11 @@ impl Worker {
             }
         }
 
-        let mut session = Session::new(credential.to_owned());
+        log::debug!(
+            "tidal: connect: startSession deviceInfo={}",
+            packet["deviceInfo"]
+        );
+        let mut session = Session::new(credential.to_owned(), packet);
         session.bind(socket_id);
         let sid = session.id.clone();
         self.session = Some(session);
@@ -748,6 +823,7 @@ impl Worker {
         );
         self.send_device_status(Some(socket_id));
         self.refresh_tick();
+        self.emit_roster();
     }
 
     fn cmd_resume_session(&mut self, socket_id: u32, packet: &Value) {
@@ -772,6 +848,7 @@ impl Worker {
         );
         self.send_status_snapshot(Some(socket_id));
         self.refresh_tick();
+        self.emit_roster();
     }
 
     fn cmd_end_session(&mut self, socket_id: u32, packet: &Value) {
@@ -790,6 +867,7 @@ impl Worker {
             let sid = session.id.clone();
             self.notify_ended_and_close(socket_id, &sid, true);
             self.refresh_tick();
+            self.emit_roster();
             return;
         }
         let sid = session.id.clone();
@@ -801,6 +879,7 @@ impl Worker {
             self.notify_ended_and_close(sock, &sid, false);
         }
         self.refresh_tick();
+        self.emit_roster();
     }
 
     // --- Queue commands --------------------------------------------------------------------
@@ -1735,6 +1814,7 @@ mod tests {
         ));
         assert!(!worker.is_blocked(1, "play"));
         assert!(worker.session.is_some());
+        assert!(matches!(events.try_recv().ok(), Some(Event::Roster(_))));
 
         // Now play reaches Sonora.
         worker.handle_server_event(ServerEvent::Packet(
@@ -1763,6 +1843,7 @@ mod tests {
                 .map(|e| matches!(e, Event::Command(Command::Pause))),
             Some(true)
         );
+        assert!(matches!(events.try_recv().ok(), Some(Event::Roster(_))));
     }
 
     #[test]
@@ -1778,6 +1859,7 @@ mod tests {
                 "sessionCredential": "cred-a"
             }),
         ));
+        assert!(matches!(events.try_recv().ok(), Some(Event::Roster(_))));
 
         worker.handle_server_event(ServerEvent::Packet(
             1,
