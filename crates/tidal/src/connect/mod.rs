@@ -5,6 +5,7 @@
 //! and translates TIDAL Connect session, queue, playback, and volume commands into Sonora's
 //! [`music::connect::Connect`] channel.
 
+mod controller;
 mod device;
 mod mdns;
 mod queue;
@@ -17,15 +18,16 @@ use std::time::{Duration, SystemTime};
 
 use futures::future::BoxFuture;
 use music::connect::{
-    Command, Connect, Event, Invite, Mode, Naming, Repeat, Request, Roster, Shuffle, Snapshot,
-    Start,
+    Command, Connect, Device, DeviceKind, Elsewhere, Event, Invite, Mode, Naming, Repeat, Request,
+    Roster, Shuffle, Snapshot, Start,
 };
 use serde_json::{Value, json};
-use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::time::Instant;
 
+use self::controller::{Controller, ControllerEvent};
 use self::device::{device_id, device_name};
-use self::mdns::MdnsAdvertisement;
+use self::mdns::{DiscoveredReceiver, DiscoveryEvent, MdnsAdvertisement, MdnsBrowser};
 use self::queue::{
     CloudError, NavReport, QueueItem, QueueServerInfo, QueueWindow, delete_cloud_active_before,
     fetch_cloud_window, put_cloud_repeat, put_cloud_shuffle, repeat_from_wire,
@@ -165,10 +167,22 @@ struct Worker {
     qualities: HashMap<String, String>,
     /// Last progress tick instant.
     next_tick: Option<Instant>,
+    /// mDNS browser discovering remote TIDAL Connect receivers on the LAN.
+    browser: Option<MdnsBrowser>,
+    discovery_rx: Option<UnboundedReceiver<DiscoveryEvent>>,
+    /// Remote TIDAL Connect receivers discovered via mDNS, keyed by receiver device id.
+    discovered: HashMap<String, DiscoveredReceiver>,
+    /// Active outbound WSS controller session to a remote receiver.
+    controller: Option<Controller>,
+    controller_tx: UnboundedSender<ControllerEvent>,
+    controller_rx: UnboundedReceiver<ControllerEvent>,
+    /// Playback state observed on the remote receiver we are currently controlling.
+    elsewhere: Option<Elsewhere>,
 }
 
 impl Worker {
     fn new(device_id: String, http: reqwest::Client, out: UnboundedSender<Event>) -> Self {
+        let (controller_tx, controller_rx) = unbounded_channel();
         Self {
             device_id,
             http,
@@ -194,6 +208,13 @@ impl Worker {
             last_player_state: "IDLE".to_owned(),
             qualities: HashMap::new(),
             next_tick: None,
+            browser: None,
+            discovery_rx: None,
+            discovered: HashMap::new(),
+            controller: None,
+            controller_tx,
+            controller_rx,
+            elsewhere: None,
         }
     }
 
@@ -219,6 +240,17 @@ impl Worker {
                         None => self.stop_receiver(),
                     }
                 }
+                disc = recv_discovery(self.discovery_rx.as_mut()) => {
+                    match disc {
+                        Some(event) => self.handle_discovery_event(event),
+                        None => self.stop_browsing(),
+                    }
+                }
+                ctrl = self.controller_rx.recv() => {
+                    if let Some(event) = ctrl {
+                        self.handle_controller_event(event);
+                    }
+                }
                 outcome = poll_cloud_load(self.cloud_load.as_mut()) => {
                     self.cloud_load = None;
                     self.finish_cloud_load(outcome);
@@ -228,6 +260,8 @@ impl Worker {
                 }
             }
         }
+        self.stop_controller();
+        self.stop_browsing();
         self.stop_receiver();
     }
 
@@ -238,11 +272,18 @@ impl Worker {
                     return;
                 }
                 self.mode = mode;
-                if mode == Mode::Publish {
-                    self.start_receiver().await;
-                } else {
+                if mode == Mode::Off {
+                    self.stop_controller();
+                    self.stop_browsing();
                     self.stop_receiver();
                     self.out.send(Event::Roster(Roster::default())).ok();
+                } else {
+                    self.start_browsing();
+                    if mode == Mode::Publish {
+                        self.start_receiver().await;
+                    } else {
+                        self.stop_receiver();
+                    }
                 }
             }
             Request::Rename(naming) => {
@@ -267,6 +308,8 @@ impl Worker {
                 }
             }
             Request::Publish(snapshot) => self.on_publish(snapshot),
+            Request::Transfer(device) => self.transfer(&device).await,
+            Request::Control(device, command) => self.control(&device, command).await,
             Request::Peek(_) => {
                 self.out.send(Event::Invite(None::<Invite>)).ok();
             }
@@ -276,10 +319,268 @@ impl Worker {
             Request::Leave => {
                 self.out.send(Event::LeaveFailed).ok();
             }
-            Request::Transfer(_)
-            | Request::Control(_, _)
-            | Request::Jump { .. }
-            | Request::Kick(_) => {}
+            Request::Jump { .. } | Request::Kick(_) => {}
+        }
+    }
+
+    fn start_browsing(&mut self) {
+        if self.browser.is_some() {
+            return;
+        }
+        let (tx, rx) = unbounded_channel();
+        match MdnsBrowser::start(self.device_id.clone(), tx) {
+            Ok(browser) => {
+                self.browser = Some(browser);
+                self.discovery_rx = Some(rx);
+            }
+            Err(error) => {
+                log::warn!("tidal: connect: cannot start mdns browser: {error:#}");
+            }
+        }
+    }
+
+    fn stop_browsing(&mut self) {
+        self.browser = None;
+        self.discovery_rx = None;
+        if !self.discovered.is_empty() {
+            self.discovered.clear();
+            self.emit_roster();
+        }
+    }
+
+    fn stop_controller(&mut self) {
+        if let Some(ctrl) = self.controller.take() {
+            ctrl.end();
+        }
+        if self.elsewhere.take().is_some() {
+            self.emit_roster();
+        }
+    }
+
+    fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
+        match event {
+            DiscoveryEvent::Found(found) => {
+                let changed = self.discovered.get(&found.id) != Some(&found);
+                if changed {
+                    log::info!(
+                        "tidal: connect: discovered receiver \"{}\" ({}) at {}:{}",
+                        found.name,
+                        found.id,
+                        found.addr,
+                        found.port
+                    );
+                    self.discovered.insert(found.id.clone(), found);
+                    self.emit_roster();
+                }
+            }
+            DiscoveryEvent::Removed(fullname) => {
+                let before = self.discovered.len();
+                self.discovered.retain(|_, item| item.fullname != fullname);
+                if self.discovered.len() != before {
+                    self.emit_roster();
+                }
+            }
+        }
+    }
+
+    fn handle_controller_event(&mut self, event: ControllerEvent) {
+        match event {
+            ControllerEvent::State {
+                device_id,
+                volume,
+                snapshot,
+            } => {
+                if self
+                    .controller
+                    .as_ref()
+                    .is_none_or(|ctrl| ctrl.device_id() != device_id)
+                {
+                    return;
+                }
+                let name = self
+                    .discovered
+                    .get(&device_id)
+                    .map(|d| d.name.clone())
+                    .or_else(|| self.elsewhere.as_ref().map(|e| e.device.name.clone()))
+                    .unwrap_or_else(|| "TIDAL Connect".to_owned());
+                self.elsewhere = Some(Elsewhere {
+                    device: Device {
+                        id: device_id,
+                        name,
+                        kind: DeviceKind::Speaker,
+                        volume,
+                    },
+                    ours: false,
+                    state: snapshot,
+                });
+                self.emit_roster();
+            }
+            ControllerEvent::Closed { device_id } => {
+                if self
+                    .controller
+                    .as_ref()
+                    .is_some_and(|ctrl| ctrl.device_id() == device_id)
+                {
+                    self.controller = None;
+                }
+                if self
+                    .elsewhere
+                    .as_ref()
+                    .is_some_and(|e| e.device.id == device_id)
+                {
+                    self.elsewhere = None;
+                    self.emit_roster();
+                }
+            }
+        }
+    }
+
+    fn emit_roster(&self) {
+        let mut devices: Vec<Device> = self
+            .discovered
+            .values()
+            .map(|found| {
+                let volume = self
+                    .elsewhere
+                    .as_ref()
+                    .filter(|e| e.device.id == found.id)
+                    .map_or(1.0, |e| e.device.volume);
+                Device {
+                    id: found.id.clone(),
+                    name: found.name.clone(),
+                    kind: DeviceKind::Speaker,
+                    volume,
+                }
+            })
+            .collect();
+        devices.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        self.out
+            .send(Event::Roster(Roster {
+                devices,
+                elsewhere: self.elsewhere.clone(),
+            }))
+            .ok();
+    }
+
+    async fn transfer(&mut self, device: &str) {
+        if device == self.device_id {
+            let taken = self.elsewhere.take();
+            if let Some(ctrl) = self.controller.take() {
+                ctrl.end();
+            }
+            self.emit_roster();
+            if let Some(elsewhere) = taken
+                && elsewhere.state.track.is_some()
+            {
+                self.out
+                    .send(Event::Command(Command::Start(Start {
+                        state: elsewhere.state,
+                        preserve_queue: true,
+                        restart: true,
+                    })))
+                    .ok();
+            }
+            return;
+        }
+
+        let Some(target) = self.discovered.get(device).cloned() else {
+            self.out.send(Event::TransferFailed(device.to_owned())).ok();
+            return;
+        };
+
+        let from_local = self.now.is_some();
+        let initial = self
+            .now
+            .clone()
+            .or_else(|| self.elsewhere.as_ref().map(|e| e.state.clone()));
+
+        if let Some(ctrl) = self.controller.as_ref()
+            && ctrl.device_id() == device
+        {
+            if let Some(snap) = initial {
+                ctrl.load(snap);
+            }
+            if from_local {
+                self.out.send(Event::Command(Command::Released)).ok();
+            }
+            return;
+        }
+
+        let previous = self.controller.take();
+        match Controller::connect(target.clone(), initial.clone(), self.controller_tx.clone()).await
+        {
+            Ok(ctrl) => {
+                if let Some(old) = previous {
+                    old.end();
+                }
+                self.controller = Some(ctrl);
+                self.elsewhere = Some(Elsewhere {
+                    device: Device {
+                        id: target.id,
+                        name: target.name,
+                        kind: DeviceKind::Speaker,
+                        volume: 1.0,
+                    },
+                    ours: false,
+                    state: initial.unwrap_or_else(|| Arc::new(Snapshot::default())),
+                });
+                self.emit_roster();
+                if from_local {
+                    self.out.send(Event::Command(Command::Released)).ok();
+                }
+            }
+            Err(error) => {
+                log::warn!(
+                    "tidal: connect: cannot transfer to {}: {error:#}",
+                    target.name
+                );
+                self.controller = previous;
+                self.out.send(Event::TransferFailed(device.to_owned())).ok();
+            }
+        }
+    }
+
+    async fn control(&mut self, device: &str, command: Command) {
+        if let Some(ctrl) = self.controller.as_ref()
+            && ctrl.device_id() == device
+        {
+            ctrl.send_command(command);
+            return;
+        }
+        if let Command::Start(start) = command
+            && let Some(target) = self.discovered.get(device).cloned()
+        {
+            let previous = self.controller.take();
+            match Controller::connect(
+                target.clone(),
+                Some(start.state.clone()),
+                self.controller_tx.clone(),
+            )
+            .await
+            {
+                Ok(ctrl) => {
+                    if let Some(old) = previous {
+                        old.end();
+                    }
+                    self.controller = Some(ctrl);
+                    self.elsewhere = Some(Elsewhere {
+                        device: Device {
+                            id: target.id,
+                            name: target.name,
+                            kind: DeviceKind::Speaker,
+                            volume: 1.0,
+                        },
+                        ours: false,
+                        state: start.state,
+                    });
+                    self.emit_roster();
+                }
+                Err(error) => {
+                    log::warn!("tidal: connect: cannot start on {}: {error:#}", target.name);
+                    self.controller = previous;
+                    self.out.send(Event::TransferFailed(device.to_owned())).ok();
+                }
+            }
         }
     }
 
@@ -1363,6 +1664,15 @@ fn player_status_packet(snap: &Snapshot) -> Value {
 }
 
 async fn recv_server_event(rx: Option<&mut UnboundedReceiver<ServerEvent>>) -> Option<ServerEvent> {
+    match rx {
+        Some(rx) => rx.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+async fn recv_discovery(
+    rx: Option<&mut UnboundedReceiver<DiscoveryEvent>>,
+) -> Option<DiscoveryEvent> {
     match rx {
         Some(rx) => rx.recv().await,
         None => std::future::pending().await,

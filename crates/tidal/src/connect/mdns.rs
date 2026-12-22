@@ -1,7 +1,10 @@
 //! mDNS advertisement of `_tidalconnect._tcp.local.` so TIDAL apps discover Sonora on the LAN.
 
+use std::net::IpAddr;
+
 use anyhow::{Context as _, Result};
-use mdns_sd::{ServiceDaemon, ServiceInfo};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo};
+use tokio::sync::mpsc::UnboundedSender;
 
 use super::device::MODEL_NAME;
 
@@ -67,6 +70,112 @@ impl Drop for MdnsAdvertisement {
         let _ = self.daemon.shutdown();
         log::debug!("tidal: connect: mdns service stopped");
     }
+}
+
+/// A remote TIDAL Connect receiver discovered on the LAN via mDNS.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct DiscoveredReceiver {
+    pub id: String,
+    pub fullname: String,
+    pub name: String,
+    pub addr: IpAddr,
+    pub port: u16,
+}
+
+/// Discovery updates emitted by [`MdnsBrowser`].
+#[derive(Clone, Debug)]
+pub(super) enum DiscoveryEvent {
+    Found(DiscoveredReceiver),
+    Removed(String),
+}
+
+/// Browses `_tidalconnect._tcp.local.` on the LAN until dropped.
+pub(super) struct MdnsBrowser {
+    daemon: ServiceDaemon,
+}
+
+impl MdnsBrowser {
+    /// Starts browsing for TIDAL Connect receivers, ignoring our own `own_device_id`.
+    pub(super) fn start(
+        own_device_id: String,
+        tx: UnboundedSender<DiscoveryEvent>,
+    ) -> Result<Self> {
+        let daemon = ServiceDaemon::new().context("cannot start mdns browser for tidal connect")?;
+        let receiver = daemon
+            .browse(SERVICE_TYPE)
+            .context("cannot browse tidal connect mdns services")?;
+        std::thread::Builder::new()
+            .name("tidal-mdns-browse".to_owned())
+            .spawn(move || {
+                while let Ok(event) = receiver.recv() {
+                    match event {
+                        ServiceEvent::ServiceResolved(info) => {
+                            let id = info
+                                .get_property_val_str("id")
+                                .unwrap_or_default()
+                                .trim()
+                                .to_owned();
+                            if id.is_empty() || id == own_device_id {
+                                continue;
+                            }
+                            let Some(addr) = preferred_ip(info.get_addresses()) else {
+                                continue;
+                            };
+                            let name = info
+                                .get_property_val_str("fn")
+                                .filter(|s| !s.trim().is_empty())
+                                .or_else(|| info.get_property_val_str("mn"))
+                                .unwrap_or("TIDAL Connect")
+                                .trim()
+                                .to_owned();
+                            let found = DiscoveredReceiver {
+                                id,
+                                fullname: info.get_fullname().to_owned(),
+                                name,
+                                addr,
+                                port: info.get_port(),
+                            };
+                            if tx.send(DiscoveryEvent::Found(found)).is_err() {
+                                break;
+                            }
+                        }
+                        ServiceEvent::ServiceRemoved(_, fullname) => {
+                            if tx.send(DiscoveryEvent::Removed(fullname)).is_err() {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .context("cannot spawn tidal connect mdns browser thread")?;
+        log::info!("tidal: connect: browsing {SERVICE_TYPE}");
+        Ok(Self { daemon })
+    }
+}
+
+impl Drop for MdnsBrowser {
+    fn drop(&mut self) {
+        let _ = self.daemon.stop_browse(SERVICE_TYPE);
+        let _ = self.daemon.shutdown();
+        log::debug!("tidal: connect: mdns browser stopped");
+    }
+}
+
+fn preferred_ip(addrs: &std::collections::HashSet<mdns_sd::ScopedIp>) -> Option<IpAddr> {
+    let mut loopback = None;
+    let mut v6 = None;
+    for scoped in addrs {
+        let ip = scoped.to_ip_addr();
+        match ip {
+            IpAddr::V4(v4) if !v4.is_loopback() && !v4.is_link_local() => return Some(ip),
+            IpAddr::V4(_) if loopback.is_none() => loopback = Some(ip),
+            IpAddr::V6(v6_addr) if !v6_addr.is_loopback() && v6.is_none() => v6 = Some(ip),
+            _ => {}
+        }
+    }
+    v6.or(loopback)
+        .or_else(|| addrs.iter().next().map(|s| s.to_ip_addr()))
 }
 
 fn build_service_info(device_id: &str, port: u16, friendly_name: &str) -> Result<ServiceInfo> {
