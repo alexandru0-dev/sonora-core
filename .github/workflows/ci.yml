@@ -1,0 +1,116 @@
+name: ci
+
+# A change that only touches prose cannot change what compiles.
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md"]
+  pull_request:
+    paths-ignore: ["**/*.md"]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  # The apps that use these crates release for all of these systems, so each one is linted for real.
+  # The tests run on Linux alone.
+  lint:
+    name: clippy on ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+          - target: aarch64-apple-darwin
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      # The cache action trusts the runner image's package index and never refreshes it, so once
+      # Ubuntu replaces a package it caches an empty install and every build fails to link.
+      - name: system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libasound2-dev
+
+      # rust-toolchain.toml pins the toolchain cargo runs, along with its components.
+      - name: rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: lint-${{ matrix.target }}
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: rustfmt
+        if: runner.os == 'Linux'
+        run: cargo fmt --all --check
+
+      - name: clippy
+        run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+  test:
+    name: tests
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential pkg-config cmake libasound2-dev
+
+      - name: rust toolchain
+        run: rustup toolchain install
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: test
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # The dev profile optimises the sound path for a usable debug build, which makes compiling it
+      # for the tests take three times as long. The tests do not need it.
+      - name: tests
+        run: >-
+          cargo test --workspace --locked
+          --config 'profile.dev.package.engine.opt-level=0'
+          --config 'profile.dev.package.sound.opt-level=0'
+
+  # What the iPhone app links has to compile for it. YouTube is left out, since QuickJS needs
+  # bindings generated for iOS, which the app's own manifest asks for.
+  ios:
+    name: check for aarch64-apple-ios
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: rust toolchain
+        run: rustup toolchain install && rustup target add aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ios
+          cache-on-failure: true
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: check
+        run: >-
+          cargo check --locked --target aarch64-apple-ios
+          -p archive -p rooms -p logic -p scrobble -p lyric-sources
+          -p apple -p deezer -p jellyfin -p plex -p soundcloud -p spotify -p subsonic -p tidal

@@ -4,9 +4,14 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use anyhow::{Context as _, Result};
-use music::features::{CollectionRadio, Radio};
+use music::features::{AiMarks, CollectionRadio, Radio};
 use music::{MusicApi, RadioSeed, Track, TrackId};
 
+use crate::ai::drop_marked;
+
+/// How many more stretches a station fetches when every song of one is marked as made by AI and
+/// left out, so a station that opens on such a song still starts.
+pub(crate) const MARKED_STRETCHES: usize = 3;
 /// How few tracks may be left to play before the next stretch of radio is asked for. Asking this
 /// early keeps the wait for the station off the gap between two tracks.
 pub const LOOKAHEAD: usize = 10;
@@ -142,6 +147,29 @@ pub async fn songs_radio(
             blend(radio, seeds.into(), 0).await
         }
     }
+}
+
+/// The first songs of a track's radio that `heard` does not hold, for a queue that goes on by
+/// itself. Songs `marks` says are made by AI are left out, and a page of nothing but those moves on
+/// to the next, as a station does.
+pub async fn unheard_radio(
+    radio: &dyn Radio,
+    seed: &str,
+    heard: &HashSet<TrackId>,
+    marks: Option<Arc<dyn AiMarks>>,
+) -> Result<Vec<Track>> {
+    let (mut tracks, mut next) = radio.track_radio(seed, None).await?;
+    unheard(&mut tracks, heard);
+    drop_marked(marks.clone(), &mut tracks).await;
+    for _ in 0..MARKED_STRETCHES {
+        let Some(from) = next.take().filter(|_| tracks.is_empty() && marks.is_some()) else {
+            break;
+        };
+        (tracks, next) = radio.track_radio(seed, Some(&from)).await?;
+        unheard(&mut tracks, heard);
+        drop_marked(marks.clone(), &mut tracks).await;
+    }
+    Ok(tracks)
 }
 
 /// A station a queue is following: the track it grew from, the continuation its next stretch is

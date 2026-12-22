@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::time::Duration;
 
-use music::{GenreDetail, GenreItem, GenreSection, ItemId, SectionLink, Track};
+use music::{Album, GenreDetail, GenreItem, GenreSection, ItemId, SectionLink, Track, TrackId};
 
 const GROUP_SIZE: usize = 10;
 const LIMIT: usize = GROUP_SIZE * 3;
@@ -143,6 +143,89 @@ fn artist_key(track: &Track) -> &str {
                 .unwrap_or(&artist.name)
         })
         .unwrap_or(&track.artists)
+}
+
+/// The page made of the provider's `sections`, with the new releases and the editors' picks among
+/// them unless the provider has a shelf of its own that opens their page. `drawn` is the page the
+/// listener looks at. A shelf already drawn there stays where it is with the cards it has, and one
+/// that only arrives now goes to the end, so nothing moves under their eyes. Without it each goes
+/// to its place near the top.
+pub fn composed(
+    sections: &[GenreSection],
+    released: &[Album],
+    editors: Option<&GenreSection>,
+    drawn: Option<&[GenreSection]>,
+) -> Vec<GenreSection> {
+    let mut page = sections.to_vec();
+    let releases = (!released.is_empty()).then(|| GenreSection {
+        title: RELEASES_TITLE.to_owned(),
+        items: released
+            .iter()
+            .take(ADDED_LIMIT)
+            .cloned()
+            .map(GenreItem::Album)
+            .collect(),
+        more: Some(SectionLink::Releases),
+    });
+
+    let place = |link: &SectionLink| {
+        drawn?
+            .iter()
+            .position(|section| section.more.as_ref() == Some(link))
+    };
+    let shown = drawn.unwrap_or_default();
+    // The drawn ones go back first and from the top down, so each lands where it was.
+    let mut added = [
+        (SectionLink::Releases, releases),
+        (SectionLink::Picks, editors.cloned()),
+    ]
+    .map(|(link, added)| (place(&link), link, added));
+    added.sort_by_key(|(place, ..)| place.unwrap_or(usize::MAX));
+    for (place, link, added) in added {
+        let link = Some(link);
+        if page.iter().any(|section| section.more == link) {
+            continue;
+        }
+        match (place, added) {
+            (Some(at), _) => page.insert(at.min(page.len()), shown[at].clone()),
+            (None, None) => {}
+            (None, Some(added)) if drawn.is_some() => page.push(added),
+            (None, Some(added)) => {
+                // The editors' picks follow the new releases, whichever of the two put
+                // that shelf on the page.
+                let at = page
+                    .iter()
+                    .position(|section| section.more == Some(SectionLink::Releases))
+                    .map_or(ADDED_PLACE, |at| at + 1);
+                page.insert(at.min(page.len()), added);
+            }
+        }
+    }
+    page
+}
+
+/// What Quick picks shows: the recent items, then the picks that are not among them already, up to
+/// [`PICKS_LIMIT`].
+pub fn quick_picks(recent: &[GenreItem], picks: &[Track]) -> Vec<GenreItem> {
+    let mut quick_picks = recent.to_vec();
+    let played: HashSet<&TrackId> = recent
+        .iter()
+        .filter_map(|item| match item {
+            GenreItem::Track(track) => track.id.as_ref(),
+            _ => None,
+        })
+        .collect();
+    let room = PICKS_LIMIT.saturating_sub(quick_picks.len());
+    let picks: Vec<GenreItem> = picks
+        .iter()
+        .filter(|track| track.id.as_ref().is_none_or(|id| !played.contains(id)))
+        .take(room)
+        .cloned()
+        .map(GenreItem::Track)
+        .collect();
+    quick_picks.extend(picks);
+    quick_picks.truncate(PICKS_LIMIT);
+    quick_picks
 }
 
 #[cfg(test)]

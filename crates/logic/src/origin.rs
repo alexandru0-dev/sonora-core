@@ -10,11 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ai::drop_marked;
 use crate::library::Shelf;
-use crate::station;
-
-/// How many more stretches a station fetches when every song of one is marked as made by AI and
-/// left out, so a station that opens on such a song still starts.
-const MARKED_STRETCHES: usize = 3;
+use crate::station::{self, MARKED_STRETCHES};
 
 /// What kind of collection a queued track came from.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

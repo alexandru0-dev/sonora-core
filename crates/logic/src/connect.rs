@@ -18,9 +18,9 @@ use crate::queue::{Order, QueueKind, QueuePosition};
 
 /// How long a volume or a play state asked of another device is shown before the device has
 /// reported it. Reports still on their way when it was asked would otherwise undo it.
-const HOLD: Duration = Duration::from_secs(5);
+pub const HOLD: Duration = Duration::from_secs(5);
 /// How close a reported position has to come to the one asked for to count as it.
-const SEEK_MATCH: Duration = Duration::from_secs(2);
+pub const SEEK_MATCH: Duration = Duration::from_secs(2);
 
 /// What a start loads: the collection to play, where in it, its origin, the queue window to
 /// apply, and whether that window still misses songs.

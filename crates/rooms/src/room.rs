@@ -24,6 +24,38 @@ pub const NUDGE: Duration = Duration::from_millis(80);
 /// last.
 pub const LATE: Duration = Duration::from_secs(5);
 
+/// How many digits a session code has.
+pub const CODE_LENGTH: usize = 6;
+/// How often playback here is compared with the session's.
+pub const CHECK: Duration = Duration::from_secs(2);
+/// How many times a dropped connection is tried again before the session is given up.
+pub const RETRIES: u32 = 8;
+/// How long the session's song may be looked for here before the listener is told that nothing
+/// came of it. A lookup of its own gives up far sooner, so reaching this means no lookup
+/// answered at all.
+pub const LOOKING: Duration = Duration::from_secs(30);
+
+/// What playback here looked like when it was last shared or brought in step, so a change made
+/// here can be told apart from one the session made.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mark {
+    pub track: Option<TrackId>,
+    pub playing: bool,
+    /// The shared upcoming tracks, and whether each was queued by hand.
+    pub upcoming: Vec<(TrackId, bool)>,
+}
+
+/// What playback here is held for, which the controls say while they are off.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// The song is still being looked for on this service, which is worth saying, since a
+    /// lookup that answers nothing would otherwise read as a dead button.
+    Looking,
+    /// Nothing more will come of it here: this service does not have the song, it could not be
+    /// looked for, or it would not load. The hold lasts until the session moves on.
+    MovingOn,
+}
+
 /// The session the listener is in, as the server last described it.
 #[derive(Clone, Debug)]
 pub struct Room {

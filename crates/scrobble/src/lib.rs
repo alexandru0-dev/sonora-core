@@ -15,6 +15,7 @@ mod audioscrobbler;
 mod listenbrainz;
 mod maloja;
 mod musicbrainz;
+pub mod relay;
 mod tealfm;
 
 /// A track shorter than this never counts, and with [`Threshold::full_play`] on a play this long

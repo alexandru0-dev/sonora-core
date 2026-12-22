@@ -10,6 +10,31 @@ use music::RadioStation;
 use rusqlite::{Connection, params};
 use storage::Database;
 
+/// Who keeps a station: Sonora itself, in its own database, or the server of the account in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Keeper {
+    Sonora,
+    Server,
+}
+
+/// A station as the Radio page lists it, with who keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Listed {
+    pub station: RadioStation,
+    pub keeper: Keeper,
+}
+
+impl Listed {
+    /// An id that tells this station apart from every other listed one, across both keepers.
+    pub fn key(&self) -> String {
+        let keeper = match self.keeper {
+            Keeper::Sonora => "own",
+            Keeper::Server => "server",
+        };
+        format!("{keeper}-{}", self.station.id)
+    }
+}
+
 /// The logos kept under one account's keys, found by a range over the primary key.
 const SCOPED_COVERS: &str =
     "SELECT station, cover FROM radio_station_covers WHERE station >= ?1 AND station < ?2";
@@ -158,6 +183,6 @@ fn now() -> i64 {
 }
 
 /// What the logo of the server's station `id` is kept under, for the account `scope`.
-fn cover_key(scope: &str, id: &str) -> String {
+pub fn cover_key(scope: &str, id: &str) -> String {
     format!("{scope}:{id}")
 }

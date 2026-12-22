@@ -29,7 +29,7 @@ pub fn keep_displayed_first(hits: &mut Vec<LyricsHit>, displayed: Option<&Lyrics
     true
 }
 
-fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
+pub fn same(left: &LyricsHit, right: &LyricsHit) -> bool {
     left.source == right.source
         && left.title == right.title
         && left.artist == right.artist

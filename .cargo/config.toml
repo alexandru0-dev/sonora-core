@@ -1,0 +1,2 @@
+[alias]
+prober = "run --package probe --example lyrics-prober --"

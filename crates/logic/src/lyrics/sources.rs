@@ -2,6 +2,7 @@
 //! romanized.
 
 use lyrics::LOCAL;
+use lyrics::romanize::Scripts;
 use music::WritingSystem;
 use serde::{Deserialize, Serialize};
 
@@ -30,6 +31,14 @@ impl RomanizationScripts {
             WritingSystem::Arabic => self.arabic,
             WritingSystem::Other => self.other,
         }
+    }
+
+    /// The writing systems turned on, as the romanizer takes them.
+    pub fn scripts(self) -> Scripts {
+        WritingSystem::ALL
+            .into_iter()
+            .filter(|system| self.contains(*system))
+            .collect()
     }
 
     pub fn set(&mut self, writing_system: WritingSystem, enabled: bool) {

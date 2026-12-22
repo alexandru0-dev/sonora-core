@@ -7,7 +7,8 @@ use std::time::Duration;
 
 use anyhow::{Context as _, Result};
 use rusqlite::{Connection, params};
-use scrobble::{Account, KeyRefused, Play, Rejected, Service};
+use scrobble::relay::{Verdict, judge};
+use scrobble::{Account, Play, Rejected, Service};
 use storage::Database;
 use tokio::runtime::Handle;
 use tokio::sync::mpsc;
@@ -19,37 +20,6 @@ const LIMIT: i64 = 5000;
 /// doubles the wait, up to `LONGEST_WAIT`.
 const FIRST_WAIT: Duration = Duration::from_secs(60);
 const LONGEST_WAIT: Duration = Duration::from_secs(30 * 60);
-
-/// Whether one answer from a service refused the API key. It carries the session it was sent
-/// with, so an answer that arrives after the account was replaced is dropped.
-pub struct Verdict {
-    pub service: &'static str,
-    pub session: String,
-    pub refused: bool,
-}
-
-/// Tells the entity whether a service took the key, from the answer to one submission. Any other
-/// failure says nothing about the key, so it sends nothing.
-pub fn judge(
-    verdicts: &mpsc::UnboundedSender<Verdict>,
-    service: &'static str,
-    account: &Account,
-    answer: &anyhow::Result<()>,
-) {
-    let refused = match answer {
-        Ok(()) => false,
-        Err(error) if KeyRefused::in_error(error) => true,
-        Err(_) => return,
-    };
-    let session = account.session.clone();
-    verdicts
-        .send(Verdict {
-            service,
-            session,
-            refused,
-        })
-        .ok();
-}
 
 /// What the sender of one service is asked to do.
 pub enum Submit {

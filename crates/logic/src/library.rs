@@ -7,7 +7,7 @@ use std::hash::{BuildHasherDefault, DefaultHasher, Hash, Hasher};
 use std::ops::{Deref, DerefMut};
 use std::sync::Arc;
 
-use music::{Album, ItemId, PinTargetKind, Playlist, SavedArtist, Track, TrackId};
+use music::{Album, Arrival, ItemId, PinTargetKind, Playlist, SavedArtist, Track, TrackId};
 
 const FATAL: [LibraryPart; 3] = [
     LibraryPart::Tracks,
@@ -120,7 +120,7 @@ pub struct Dates {
 
 impl Dates {
     /// The days of the albums or artists. Tracks are kept by their own id in `tracks`.
-    fn of(&self, part: LibraryPart) -> Option<&HashMap<ItemId, i64>> {
+    pub fn of(&self, part: LibraryPart) -> Option<&HashMap<ItemId, i64>> {
         match part {
             LibraryPart::Albums => Some(&self.albums),
             LibraryPart::Artists => Some(&self.artists),
@@ -265,6 +265,31 @@ pub fn settle(
     };
     if let Some(reason) = failure {
         *state = LibraryState::Failed(reason);
+    }
+}
+
+/// Lays the favorite changes a listener made over `tracks` a load has just read, so the list shows
+/// the change rather than the provider's list from before it. Each edit names its track, with the
+/// track itself for a favorite and nothing for one taken out. `undated` is the end the latest
+/// addition sits at on a list without dates, where a song favorited again moves to that end even
+/// when the load still lists it where it was.
+pub fn lay_over(
+    tracks: &mut Vec<Track>,
+    edits: Vec<(TrackId, Option<Track>)>,
+    undated: Option<Arrival>,
+) {
+    let arrival = undated.unwrap_or(Arrival::OldestFirst);
+    for (id, edit) in edits {
+        let held = |track: &Track| track.id.as_ref() == Some(&id);
+        match (edit, tracks.iter().position(held), undated) {
+            (Some(track), None, _) => arrival.admit(tracks, track),
+            (Some(_), Some(at), Some(arrival)) => {
+                let row = tracks.remove(at);
+                arrival.admit(tracks, row);
+            }
+            (Some(_), Some(_), None) => {}
+            (None, _, _) => tracks.retain(|track| !held(track)),
+        }
     }
 }
 
@@ -498,7 +523,7 @@ impl Hasher for Hashed {
 
 impl Index {
     /// Builds the index, keeping the first row for each ID.
-    fn of<T: Keyed>(rows: &[T]) -> Self {
+    pub fn of<T: Keyed>(rows: &[T]) -> Self {
         let mut index = Index {
             slots: HashMap::with_capacity_and_hasher(rows.len(), BuildHasherDefault::default()),
             spill: Vec::new(),
