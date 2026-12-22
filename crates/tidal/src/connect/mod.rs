@@ -93,6 +93,9 @@ pub(crate) fn open(http: reqwest::Client) -> Handle {
 #[derive(Clone, Debug)]
 struct RemoteController {
     id: String,
+    /// When the controller is itself a TIDAL Connect receiver (e.g. another Sonora instance), its
+    /// receiver device id so we don't list it twice alongside its mDNS entry.
+    peer_id: Option<String>,
     name: String,
     kind: DeviceKind,
 }
@@ -152,8 +155,14 @@ fn parse_controller(session_id: &str, packet: &Value) -> RemoteController {
     } else {
         DeviceKind::Phone
     };
+    let peer_id = info["id"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     RemoteController {
         id: format!("tidal-controller:{session_id}"),
+        peer_id,
         name,
         kind,
     }
@@ -499,6 +508,11 @@ impl Worker {
             .collect();
         if let Some(session) = self.session.as_ref()
             && !session.sockets.is_empty()
+            && !session
+                .controller
+                .peer_id
+                .as_deref()
+                .is_some_and(|id| self.discovered.contains_key(id))
         {
             devices.push(Device {
                 id: session.controller.id.clone(),
@@ -577,7 +591,14 @@ impl Worker {
         }
 
         let previous = self.controller.take();
-        match Controller::connect(target.clone(), initial.clone(), self.controller_tx.clone()).await
+        match Controller::connect(
+            target.clone(),
+            self.device_id.clone(),
+            self.name.clone(),
+            initial.clone(),
+            self.controller_tx.clone(),
+        )
+        .await
         {
             Ok(ctrl) => {
                 if let Some(old) = previous {
@@ -623,6 +644,8 @@ impl Worker {
             let previous = self.controller.take();
             match Controller::connect(
                 target.clone(),
+                self.device_id.clone(),
+                self.name.clone(),
                 Some(start.state.clone()),
                 self.controller_tx.clone(),
             )

@@ -55,6 +55,8 @@ impl Controller {
     /// over `initial` playback state once `notifySessionStarted` arrives.
     pub(super) async fn connect(
         target: DiscoveredReceiver,
+        own_id: String,
+        own_name: String,
         initial: Option<Arc<Snapshot>>,
         events: UnboundedSender<ControllerEvent>,
     ) -> Result<Self> {
@@ -79,7 +81,9 @@ impl Controller {
 
         let (actions_tx, actions_rx) = unbounded_channel();
         let device_id = target.id.clone();
-        let task = tokio::spawn(run_session(target, ws, initial, actions_rx, events));
+        let task = tokio::spawn(run_session(
+            target, own_id, own_name, ws, initial, actions_rx, events,
+        ));
 
         Ok(Self {
             device_id,
@@ -191,6 +195,8 @@ impl SessionState {
 
 async fn run_session<S>(
     target: DiscoveredReceiver,
+    own_id: String,
+    own_name: String,
     ws: tokio_tungstenite::WebSocketStream<S>,
     initial: Option<Arc<Snapshot>>,
     mut actions: UnboundedReceiver<Action>,
@@ -206,7 +212,8 @@ async fn run_session<S>(
         "requestId": state.req_id(),
         "sessionCredential": "",
         "deviceInfo": {
-            "name": "Sonora",
+            "id": own_id,
+            "name": own_name,
         },
     });
     if sink
