@@ -6,6 +6,7 @@
 pub mod ai;
 pub mod connect;
 pub mod downloads;
+pub mod history;
 pub mod home;
 pub mod library;
 pub mod links;

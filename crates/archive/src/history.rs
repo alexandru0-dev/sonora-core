@@ -1,18 +1,15 @@
 //! The listening history: every play made here and the ones a provider reports with their times,
 //! kept in `state.sqlite` under the account they belong to.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context as _, Result};
+use logic::history::LOCAL_LIMIT;
 use music::{ArtistRef, ItemId, Plays, Track, TrackId};
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params, params_from_iter};
 use storage::Database;
-
-/// How many plays of one account the history keeps, on disk and in the list.
-pub const LOCAL_LIMIT: usize = 5000;
 
 /// Every column of `plays`, in the order a [`Row`] holds them.
 const COLUMNS: &str = "scope, provider, track_id, played_at, name, playable, artists, \
@@ -407,43 +404,4 @@ pub fn now() -> i64 {
         .unwrap_or_default()
         .as_millis()
         .min(i64::MAX as u128) as i64
-}
-
-/// Folds the provider's cross-device recently played into the local play log. The timestamped
-/// local log leads, so whatever just played here stays on top. Played-elsewhere tracks fold in
-/// after, deduped, in the provider's newest-first order. A failed fetch folds in nothing, and
-/// no more than `limit` plays come back.
-pub fn merge_recent(recent: Result<Vec<Track>>, mut local: Vec<Track>, limit: usize) -> Vec<Track> {
-    let mut recent = recent.unwrap_or_else(|error| {
-        log::warn!("history: cannot load the provider's recently played: {error:#}");
-        Vec::new()
-    });
-    local.truncate(limit);
-    let fresh: Vec<bool> = {
-        let mut seen: HashSet<&TrackId> =
-            local.iter().filter_map(|track| track.id.as_ref()).collect();
-        recent
-            .iter()
-            .map(|track| track.id.as_ref().is_some_and(|id| seen.insert(id)))
-            .collect()
-    };
-    let mut fresh = fresh.into_iter();
-    recent.retain(|_| fresh.next().unwrap_or(false));
-    recent.truncate(limit - local.len());
-    local.reserve_exact(recent.len());
-    local.extend(recent);
-    local
-}
-
-/// Drops every play after the first of the same track at the same time, keeping the order.
-pub fn dedupe(plays: &mut Vec<Track>) {
-    let first: Vec<bool> = {
-        let mut seen = HashSet::new();
-        plays
-            .iter()
-            .map(|track| seen.insert((track.id.as_ref(), track.added_at)))
-            .collect()
-    };
-    let mut first = first.into_iter();
-    plays.retain(|_| first.next().unwrap_or(true));
 }
