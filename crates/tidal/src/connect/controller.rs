@@ -47,7 +47,7 @@ enum Action {
 pub(super) struct Controller {
     device_id: String,
     actions: UnboundedSender<Action>,
-    task: JoinHandle<()>,
+    task: Option<JoinHandle<()>>,
 }
 
 impl Controller {
@@ -84,7 +84,7 @@ impl Controller {
         Ok(Self {
             device_id,
             actions: actions_tx,
-            task,
+            task: Some(task),
         })
     }
 
@@ -102,16 +102,20 @@ impl Controller {
         let _ = self.actions.send(Action::Command(command));
     }
 
-    /// Gracefully ends the remote session and disconnects.
-    pub(super) fn end(&self) {
+    /// Gracefully ends the remote session and disconnects, letting the background task flush
+    /// `endSession` and the WebSocket close frame before exiting.
+    pub(super) fn end(mut self) {
         let _ = self.actions.send(Action::End);
+        let _ = self.task.take();
     }
 }
 
 impl Drop for Controller {
     fn drop(&mut self) {
-        let _ = self.actions.send(Action::End);
-        self.task.abort();
+        if let Some(task) = self.task.take() {
+            let _ = self.actions.send(Action::End);
+            task.abort();
+        }
     }
 }
 
@@ -244,6 +248,7 @@ async fn run_session<S>(
                             let end = json!({
                                 "command": "endSession",
                                 "sessionId": sid,
+                                "stopCasting": true,
                             });
                             let _ = sink.send(Message::Text(end.to_string().into())).await;
                         }

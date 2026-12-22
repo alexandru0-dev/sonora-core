@@ -776,6 +776,11 @@ impl Worker {
     // --- Session commands ------------------------------------------------------------------
 
     fn cmd_start_session(&mut self, socket_id: u32, packet: &Value) {
+        // If this instance is currently casting to another receiver, stop that session so two
+        // receivers don't keep playing at once when a controller takes over here.
+        if self.controller.is_some() {
+            self.stop_controller();
+        }
         let credential = packet["sessionCredential"].as_str().unwrap_or_default();
         if let Some(session) = self.session.as_mut() {
             if session.credential == credential {
