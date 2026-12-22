@@ -17,8 +17,9 @@ use music::features::{
     SmartPlaylists, Transcodes,
 };
 use music::{
-    Arrival, Catalog, Connection, Features, Libraries, Library, MusicApi as _, MusicProvider,
-    PlaybackFactory, ProviderSession, RadioSeed, Shape, SignIn, credentials,
+    Arrival, Catalog, Connection, ConnectionAuth, Features, Libraries, Library, MusicApi as _,
+    MusicProvider, PlaybackFactory, ProviderSession, RadioSeed, ServerAuth, Shape, SignIn,
+    credentials,
 };
 
 pub use client::SubsonicClient;
@@ -282,8 +283,10 @@ impl MusicProvider for SubsonicProvider {
     fn sign_in_options(&self) -> Vec<SignIn> {
         vec![SignIn::Credentials {
             server: String::new(),
-            username: String::new(),
-            password: String::new(),
+            auth: ServerAuth::Password {
+                username: String::new(),
+                password: String::new(),
+            },
             name: None,
         }]
     }
@@ -299,7 +302,9 @@ impl MusicProvider for SubsonicProvider {
     fn connection(&self) -> Option<Connection> {
         auth::load(self.slug).map(|credentials| Connection {
             server: credentials.server,
-            username: credentials.username,
+            auth: ConnectionAuth::Password {
+                username: credentials.username,
+            },
             name: credentials.name,
         })
     }
@@ -355,8 +360,7 @@ impl MusicProvider for SubsonicProvider {
     ) -> Result<ProviderSession> {
         let SignIn::Credentials {
             server,
-            username,
-            password,
+            auth: ServerAuth::Password { username, password },
             name,
         } = method
         else {

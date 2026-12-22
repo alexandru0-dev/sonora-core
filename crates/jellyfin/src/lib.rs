@@ -19,8 +19,9 @@ use music::features::{
     PlaylistOrder, PlaylistVisibility, Radio, Transcodes,
 };
 use music::{
-    Catalog, Connection, Features, MusicApi as _, MusicProvider, PlaybackFactory, PromptSink,
-    ProviderSession, Shape, SignIn, SignInFailure, SignInProblem, SignInPrompt, credentials,
+    Catalog, Connection, ConnectionAuth, Features, MusicApi as _, MusicProvider, PlaybackFactory,
+    PromptSink, ProviderSession, ServerAuth, Shape, SignIn, SignInFailure, SignInProblem,
+    SignInPrompt, credentials,
 };
 use reqwest::header::AUTHORIZATION;
 
@@ -196,8 +197,10 @@ impl MusicProvider for JellyfinProvider {
     fn sign_in_options(&self) -> Vec<SignIn> {
         vec![SignIn::Credentials {
             server: String::new(),
-            username: String::new(),
-            password: String::new(),
+            auth: ServerAuth::Password {
+                username: String::new(),
+                password: String::new(),
+            },
             name: None,
         }]
     }
@@ -213,7 +216,9 @@ impl MusicProvider for JellyfinProvider {
     fn connection(&self) -> Option<Connection> {
         auth::load(self.slug).map(|credentials| Connection {
             server: credentials.server,
-            username: credentials.username,
+            auth: ConnectionAuth::Password {
+                username: credentials.username,
+            },
             name: credentials.name,
         })
     }
@@ -260,8 +265,7 @@ impl MusicProvider for JellyfinProvider {
     ) -> Result<ProviderSession> {
         let SignIn::Credentials {
             server,
-            username,
-            password,
+            auth: ServerAuth::Password { username, password },
             name,
         } = method
         else {
